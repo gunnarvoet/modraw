@@ -1,0 +1,8 @@
+[package]
+name = "rust_modraw"
+version = "0.1.0"
+edition = "2024"
+
+[dependencies]
+regex = "1"
+netcdf = "0.10" # Ensure you have the netcdf C library installed on your system
