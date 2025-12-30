@@ -5,6 +5,7 @@ use std::io::{self, Read};
 
 // --- 1. Data Structures ---
 
+/// Calibration coefficients parsed from the SBE49 header.
 #[derive(Debug, Default, Clone)]
 pub struct Calibration {
     pub sn: String,
@@ -34,17 +35,39 @@ pub struct Calibration {
     pub poffset: f64,
 }
 
-struct CtdRecord {
-    time: f64,
-    temp: f64,
-    cond: f64,
-    pres: f64,
+/// Represents a single data sample from the Sea-Bird 49 CTD sensor.
+///
+/// This structure stores time and physical properties converted from raw voltage readings.
+///
+/// # Example
+/// ```
+/// let record = CtdRecord { time: 1.7e9, temp: 15.5, cond: 4.2, pres: 10.0 };
+/// assert!(record.temp < 0.0);
+/// ```
+pub struct CtdRecord {
+    /// Synchronized Unix timestamp (seconds since 1970-01-01).
+    /// Derived from the acquisition computer clock (?) at time of ingestion.
+    pub time: f64,
+    /// Water temperature in degrees Celsius (°C).
+    /// Calculated using the ITS-90 scale.
+    pub temp: f64,
+    /// Electrical conductivity in Siemens per meter (S/m).
+    pub cond: f64,
+    /// Hydrostatic pressure in decibars (dbar).
+    pub pres: f64,
 }
 
-struct GpsRecord {
-    time: f64,
-    lat: f64,
-    lon: f64,
+/// Represents a geographic position and time record from the GPS receiver.
+pub struct GpsRecord {
+    /// Computer-synchronized Unix timestamp (seconds since 1970-01-01).
+    /// Use this for aligning GPS positions with CTD sensor data.
+    pub time: f64,
+
+    /// Precise UTC timestamp extracted from the NMEA $GPGGA sentence.
+    /// This represents the true time according to GPS satellites.
+    pub nmea_time: f64,
+    pub lat: f64,
+    pub lon: f64,
 }
 
 // --- 2. The Processor (Logic & Conversion) ---
@@ -54,12 +77,19 @@ struct Processor {
 }
 
 impl Processor {
+    /// Creates a new `Processor` by parsing calibration coefficients
+    /// and time offsets from the provided file header.
+    ///
+    /// # Arguments
+    /// * `header` - A string slice containing the `.modraw`-file header.
     fn new(header: &str) -> Self {
         Self {
-            cal: parse_cal_v2(header),
+            cal: parse_ctd_cal(header),
         }
     }
 
+    /// Converts raw hex bytes into physical units.
+    /// Note: `pt_raw` is "Pressure Temperature," used to compensate the pressure sensor.
     fn parse_ctd_chunk(&self, chunk: &[u8], unix_ts: f64) -> Option<CtdRecord> {
         if chunk.len() < 38 {
             return None;
@@ -69,10 +99,6 @@ impl Processor {
         let c_raw = parse_hex(&data_part[6..12]);
         let p_raw = parse_hex(&data_part[12..18]);
         let pt_raw = parse_hex(&data_part[18..22]);
-
-        if t_raw == 0 {
-            return None;
-        }
 
         let t = self.calc_temp(t_raw);
         let p = self.calc_pres(p_raw, pt_raw);
@@ -84,46 +110,6 @@ impl Processor {
             cond: c,
             pres: p,
         })
-    }
-
-    /// Searches the file header for a numeric time offset,
-    /// ignoring Matlab-style comments starting with `%`.
-    ///
-    /// # Arguments
-    /// * `header` - A string slice containing the .modraw header metadata.
-    ///
-    /// # Returns
-    /// The numeric offset as an `f64`. Returns `0.0` if no valid offset is found.
-    fn get_header_offset(header: &str) -> f64 {
-        for line in header.lines() {
-            let trimmed = line.trim();
-
-            // 1. Skip comments and empty lines
-            if trimmed.starts_with('%') || trimmed.is_empty() {
-                continue;
-            }
-
-            // 2. Identify key lines (Case-Insensitive)
-            let lower = trimmed.to_lowercase();
-            if lower.contains("offset_time") || lower.contains("system_time") {
-                // 3. Extract the value after the '='
-                if let Some(val_part) = trimmed.split('=').nth(1) {
-                    // Clean up spaces and Matlab quotes
-                    let cleaned = val_part.trim().replace('\'', "");
-
-                    if let Ok(val) = cleaned.parse::<f64>() {
-                        // Success: We found a numeric value on a non-comment line
-                        return val;
-                    }
-                }
-            }
-        }
-
-        // Fallback if no valid offset is found
-        eprintln!(
-            "Warning: No valid numeric OFFSET_TIME found in header. Time may default to 1970."
-        );
-        0.0
     }
 
     fn parse_gps_gga(
@@ -143,11 +129,30 @@ impl Processor {
         let lat = self.nmea_to_dd(parts[2], parts[3]);
         let lon = self.nmea_to_dd(parts[4], parts[5]);
 
-        // Matlab logic: (Raw / 100) + Offset
-        let unix_ts = (laptop_ts_raw / 100.0) + header_offset;
+        // Determine computer-synchronized time
+        let laptop_time = (laptop_ts_raw / 100.0) + header_offset;
+
+        // Find "Midnight" of the CURRENT day in computer time
+        // We divide by 86400 to get total days, floor it, then multiply back
+        let seconds_since_midnight_laptop = laptop_time % 86400.0;
+        let midnight_unix = laptop_time - seconds_since_midnight_laptop;
+
+        // Parse NMEA Time (HHMMSS.ss)
+        let nmea_raw_time = parts[1];
+        let seconds_in_day = if nmea_raw_time.len() >= 6 {
+            let h = nmea_raw_time[0..2].parse::<f64>().unwrap_or(0.0);
+            let m = nmea_raw_time[2..4].parse::<f64>().unwrap_or(0.0);
+            let s = nmea_raw_time[4..].parse::<f64>().unwrap_or(0.0);
+            (h * 3600.0) + (m * 60.0) + s
+        } else {
+            0.0
+        };
+
+        let nmea_utc_time = midnight_unix + seconds_in_day;
 
         Some(GpsRecord {
-            time: unix_ts,
+            time: laptop_time,
+            nmea_time: nmea_utc_time,
             lat,
             lon,
         })
@@ -169,7 +174,7 @@ impl Processor {
         dd
     }
 
-    // Mathematical formulas (calc_temp, calc_pres, calc_cond) remain as previously defined
+    // Formulas
     fn calc_temp(&self, t_raw: u32) -> f64 {
         let mv = (t_raw as f64 - 524288.0) / 1.6e7;
         let r = (mv * 2.295e10 + 9.216e8) / (6.144e4 - mv * 5.3e5);
@@ -207,7 +212,37 @@ fn parse_hex(bytes: &[u8]) -> u32 {
     u32::from_str_radix(s.trim(), 16).unwrap_or(0)
 }
 
-fn parse_cal_v2(header: &str) -> Calibration {
+/// Searches the `.modraw`-file header for a numeric time offset,
+/// ignoring Matlab-style comments starting with `%`.
+///
+/// # Arguments
+/// * `header` - A string slice containing the .modraw header metadata.
+///
+/// # Returns
+/// The numeric offset as an `f64`. Returns `0.0` if no valid offset is found.
+fn get_header_offset(header: &str) -> f64 {
+    for line in header.lines() {
+        let trimmed = line.trim();
+        if trimmed.starts_with('%') || trimmed.is_empty() {
+            continue;
+        }
+        let lower = trimmed.to_lowercase();
+        if lower.contains("offset_time") {
+            if let Some(val_part) = trimmed.split('=').nth(1) {
+                // Clean up spaces
+                let cleaned = val_part.trim();
+                if let Ok(val) = cleaned.parse::<f64>() {
+                    return val;
+                }
+            }
+        }
+    }
+    // Fallback if no valid offset is found
+    eprintln!("Warning: No valid numeric OFFSET_TIME found in header. Time may default to 1970.");
+    0.0
+}
+
+fn parse_ctd_cal(header: &str) -> Calibration {
     let mut cal = Calibration::default();
     for line in header.lines() {
         let line = line.trim().to_lowercase();
@@ -279,9 +314,17 @@ fn write_results_to_netcdf(
     // GPS Section
     if !gps.is_empty() {
         file.add_dimension("time_gps", gps.len())?;
+
+        // Computer-synchronized time
         let mut vg_time = file.add_variable::<f64>("time_gps", &["time_gps"])?;
         vg_time.put_attribute("units", "seconds since 1970-01-01 00:00:00")?;
         vg_time.put_values(&gps.iter().map(|r| r.time).collect::<Vec<_>>(), ..)?;
+
+        // True GPS UTC time
+        let mut vg_nmea = file.add_variable::<f64>("time_gps_utc", &["time_gps"])?;
+        vg_nmea.put_attribute("units", "seconds since 1970-01-01 00:00:00")?;
+        vg_nmea.put_attribute("comment", "UTC time derived from GPGGA NMEA sentence")?;
+        vg_nmea.put_values(&gps.iter().map(|r| r.nmea_time).collect::<Vec<_>>(), ..)?;
 
         let mut v_lat = file.add_variable::<f64>("latitude", &["time_gps"])?;
         v_lat.put_attribute("units", "degrees_north")?;
@@ -356,7 +399,7 @@ fn main() -> io::Result<()> {
     }
 
     // Parse GPS
-    let header_offset = Processor::get_header_offset(&header_str);
+    let offset = get_header_offset(&header_str);
     // Use captures_iter to get access to the start/end positions in the buffer
     for caps in re_gps.captures_iter(&buffer[h_idx..]) {
         let full_match = caps.get(0).unwrap();
@@ -373,7 +416,7 @@ fn main() -> io::Result<()> {
         let laptop_ts_raw = ts_str.parse::<f64>().unwrap_or(0.0);
 
         let payload = &caps[1]; // The content of the GGA string
-        if let Some(gps_rec) = processor.parse_gps_gga(payload, laptop_ts_raw, header_offset) {
+        if let Some(gps_rec) = processor.parse_gps_gga(payload, laptop_ts_raw, offset) {
             gps_list.push(gps_rec);
         }
     }
