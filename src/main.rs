@@ -36,6 +36,14 @@ pub struct Calibration {
     pub poffset: f64,
 }
 
+/// Container for all data streams extracted from the modraw file.
+pub struct Dataset {
+    pub ctd: Vec<CtdRecord>,
+    pub gps: Vec<GpsRecord>,
+    // You can easily add more here later:
+    // pub altimeter: Vec<AltRecord>,
+}
+
 /// Represents a single data sample from the Sea-Bird 49 CTD sensor.
 ///
 /// This structure stores time and physical properties converted from raw voltage readings.
@@ -43,7 +51,7 @@ pub struct Calibration {
 /// # Example
 /// ```
 /// let record = CtdRecord { time: 1.7e9, temp: 15.5, cond: 4.2, pres: 10.0 };
-/// assert!(record.temp < 0.0);
+/// assert!(record.temp > 0.0);
 /// ```
 pub struct CtdRecord {
     /// Synchronized Unix timestamp (seconds since 1970-01-01).
@@ -72,7 +80,6 @@ pub struct GpsRecord {
 }
 
 // --- 2. The Processor (Logic & Conversion) ---
-
 struct Processor {
     cal: Calibration,
 }
@@ -89,6 +96,56 @@ impl Processor {
         }
     }
 
+    /// Orchestrator: Scans the buffer and extracts all known record types.
+    fn process_all(
+        &self,
+        buffer: &[u8],
+        h_idx: usize,
+        header_offset: f64,
+    ) -> Dataset {
+        let mut ctd = Vec::new();
+        let mut gps = Vec::new();
+
+        // Centralized Regex Definitions
+        let re_ctd = Regex::new(r"\$SB49([\s\S]+?)\*[0-9A-Fa-f]{2}\r\n").unwrap();
+        let re_gps = Regex::new(r"\$GPGGA([\s\S]+?)\*[0-9A-Fa-f]{2}\r\n").unwrap();
+
+        // Parse CTD Records
+        for caps in re_ctd.captures_iter(&buffer[h_idx..]) {
+            let payload = &caps[1];
+            let rec_size = 40;
+            let p_len = payload.len();
+            if p_len > 28 {
+                let offset = if (p_len - 28) % rec_size == 39 { 27 } else { 28 };
+                let end = if p_len > 11 { p_len - 11 } else { p_len };
+                for chunk in payload[offset..end].chunks_exact(rec_size) {
+                    let ts_hex = std::str::from_utf8(&chunk[0..16]).unwrap_or("0");
+                    let unix_ts = u64::from_str_radix(ts_hex, 16).unwrap_or(0) as f64 / 1000.0;
+                    if let Some(rec) = self.parse_ctd_chunk(chunk, unix_ts) {
+                        ctd.push(rec);
+                    }
+                }
+            }
+        }
+
+        // Parse GPS Records
+        for caps in re_gps.captures_iter(&buffer[h_idx..]) {
+            let full_match = caps.get(0).unwrap();
+            let start_in_subset = full_match.start();
+
+            let ts_start = if start_in_subset >= 10 { start_in_subset - 10 } else { 0 };
+            let ts_bytes = &buffer[h_idx + ts_start..h_idx + start_in_subset];
+            let ts_str = std::str::from_utf8(ts_bytes).unwrap_or("0");
+            let laptop_ts_raw = ts_str.parse::<f64>().unwrap_or(0.0);
+
+            if let Some(gps_rec) = self.parse_gps_gga(&caps[1], laptop_ts_raw, header_offset) {
+                gps.push(gps_rec);
+            }
+        }
+
+        Dataset { ctd, gps }  // Return in Dataset structure
+    }
+        
     /// Converts raw hex bytes into physical units.
     /// Note: `pt_raw` is "Pressure Temperature," used to compensate the pressure sensor.
     fn parse_ctd_chunk(&self, chunk: &[u8], unix_ts: f64) -> Option<CtdRecord> {
@@ -384,83 +441,41 @@ fn main() -> io::Result<()> {
     }
 
     let processor = Processor::new(&header_str);
-    let mut ctd_list = Vec::new();
-    let mut gps_list = Vec::new();
-
-    // Regex for CTD blocks and GPS GGA blocks
-    let re_ctd = Regex::new(r"\$SB49([\s\S]+?)\*[0-9A-Fa-f]{2}\r\n").unwrap();
-    let re_gps = Regex::new(r"\$GPGGA([\s\S]+?)\*[0-9A-Fa-f]{2}\r\n").unwrap();
-
-    // Parse CTD
-    for caps in re_ctd.captures_iter(&buffer[h_idx..]) {
-        let payload = &caps[1];
-        let rec_size = 40;
-        let p_len = payload.len();
-        if p_len > 28 {
-            let offset = if (p_len - 28) % rec_size == 39 {
-                27
-            } else {
-                28
-            };
-            let end = if p_len > 11 { p_len - 11 } else { p_len };
-            for chunk in payload[offset..end].chunks_exact(rec_size) {
-                let ts_hex = std::str::from_utf8(&chunk[0..16]).unwrap_or("0");
-                let unix_ts = u64::from_str_radix(ts_hex, 16).unwrap_or(0) as f64 / 1000.0;
-                if let Some(rec) = processor.parse_ctd_chunk(chunk, unix_ts) {
-                    ctd_list.push(rec);
-                }
-            }
-        }
-    }
-
-    // Parse GPS
     let offset = get_header_offset(&header_str);
-    // Use captures_iter to get access to the start/end positions in the buffer
-    for caps in re_gps.captures_iter(&buffer[h_idx..]) {
-        let full_match = caps.get(0).unwrap();
-        let start_in_subset = full_match.start();
 
-        // Find the 10 digits before the $GPGGA
-        let ts_start = if start_in_subset >= 10 {
-            start_in_subset - 10
-        } else {
-            0
-        };
-        let ts_bytes = &buffer[h_idx + ts_start..h_idx + start_in_subset];
-        let ts_str = std::str::from_utf8(ts_bytes).unwrap_or("0");
-        let laptop_ts_raw = ts_str.parse::<f64>().unwrap_or(0.0);
+    // Orchestrated Parsing
+    let data = processor.process_all(&buffer, h_idx, offset);
 
-        let payload = &caps[1]; // The content of the GGA string
-        if let Some(gps_rec) = processor.parse_gps_gga(payload, laptop_ts_raw, offset) {
-            gps_list.push(gps_rec);
-        }
+    // // Check for computer clock drift
+    // if !gps_list.is_empty() {
+    //     let mut total_drift = 0.0;
+    //     for rec in &gps_list {
+    //         total_drift += rec.time - rec.nmea_time;
+    //     }
+    //     let avg_drift = total_drift / gps_list.len() as f64;
+
+    //     println!("--- Clock health check ---");
+    //     println!(
+    //         "Average clock drift (computer - GPS): {:.3} seconds",
+    //         avg_drift
+    //     );
+
+    //     if avg_drift.abs() > 1.0 {
+    //         println!(
+    //             "Warning: Significant clock drift detected (> 1s). Check computer NTP settings."
+    //         );
+    //     } else {
+    //         println!("Clocks are well synchronized.");
+    //     }
+    //     println!("---------------------------");
+    // }
+    // Drift Health Check
+    if !data.gps.is_empty() {
+        let avg_drift = data.gps.iter().map(|r| r.time - r.nmea_time).sum::<f64>() / data.gps.len() as f64;
+        println!("--- Clock health check ---\nAvg drift: {:.3}s\n---------------------------", avg_drift);
     }
 
-    // Check for computer clock drift
-    if !gps_list.is_empty() {
-        let mut total_drift = 0.0;
-        for rec in &gps_list {
-            total_drift += rec.time - rec.nmea_time;
-        }
-        let avg_drift = total_drift / gps_list.len() as f64;
-
-        println!("--- Clock health check ---");
-        println!(
-            "Average clock drift (computer - GPS): {:.3} seconds",
-            avg_drift
-        );
-
-        if avg_drift.abs() > 1.0 {
-            println!(
-                "Warning: Significant clock drift detected (> 1s). Check computer NTP settings."
-            );
-        } else {
-            println!("Clocks are well synchronized.");
-        }
-        println!("---------------------------");
-    }
-
-    if !ctd_list.is_empty() {
+    if !data.ctd.is_empty() {
         let input_path = Path::new(input_path_str);
         let stem = input_path.file_stem().unwrap_or_default();
         let mut output_path = PathBuf::new();
@@ -479,7 +494,7 @@ fn main() -> io::Result<()> {
             output_path = input_path.with_extension("nc");
         }
 
-        match write_results_to_netcdf(&output_path, &processor.cal, ctd_list, gps_list) {
+        match write_results_to_netcdf(&output_path, &processor.cal, data.ctd, data.gps) {
             Ok(_) => println!("Success: Data written to {}", output_path.display()),
             Err(e) => {
                 eprintln!("Error: Could not write NetCDF file.");
