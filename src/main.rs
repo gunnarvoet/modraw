@@ -2,6 +2,7 @@ use regex::bytes::Regex;
 use std::env;
 use std::fs::File;
 use std::io::{self, Read};
+use std::path::{Path, PathBuf};
 
 // --- 1. Data Structures ---
 
@@ -132,14 +133,14 @@ impl Processor {
         // Determine computer-synchronized time
         let laptop_time = (laptop_ts_raw / 100.0) + header_offset;
 
-        // Find "Midnight" of the CURRENT day in computer time
+        // Find "Midnight" of the current day in computer time
         // We divide by 86400 to get total days, floor it, then multiply back
         let seconds_since_midnight_laptop = laptop_time % 86400.0;
-        let midnight_unix = laptop_time - seconds_since_midnight_laptop;
+        let mut midnight_unix = laptop_time - seconds_since_midnight_laptop;
 
         // Parse NMEA Time (HHMMSS.ss)
         let nmea_raw_time = parts[1];
-        let seconds_in_day = if nmea_raw_time.len() >= 6 {
+        let seconds_in_day_gps = if nmea_raw_time.len() >= 6 {
             let h = nmea_raw_time[0..2].parse::<f64>().unwrap_or(0.0);
             let m = nmea_raw_time[2..4].parse::<f64>().unwrap_or(0.0);
             let s = nmea_raw_time[4..].parse::<f64>().unwrap_or(0.0);
@@ -148,7 +149,17 @@ impl Processor {
             0.0
         };
 
-        let nmea_utc_time = midnight_unix + seconds_in_day;
+        // Edge Case: Day Rollover Protection
+        // If laptop says 23:59:59 and GPS says 00:00:01, the GPS is actually in the NEXT day.
+        if seconds_since_midnight_laptop > 86000.0 && seconds_in_day_gps < 400.0 {
+            midnight_unix += 86400.0;
+        }
+        // If laptop says 00:00:01 and GPS says 23:59:59, the GPS is in the PREVIOUS day.
+        else if seconds_since_midnight_laptop < 400.0 && seconds_in_day_gps > 86000.0 {
+            midnight_unix -= 86400.0;
+        }
+
+        let nmea_utc_time = midnight_unix + seconds_in_day_gps;
 
         Some(GpsRecord {
             time: laptop_time,
@@ -284,13 +295,13 @@ fn parse_ctd_cal(header: &str) -> Calibration {
     cal
 }
 
-fn write_results_to_netcdf(
-    path: &str,
+fn write_results_to_netcdf<P: AsRef<Path>>(
+    path: P,
     cal: &Calibration,
     ctd: Vec<CtdRecord>,
     gps: Vec<GpsRecord>,
 ) -> Result<(), netcdf::Error> {
-    let mut file = netcdf::create(path)?;
+    let mut file = netcdf::create(path.as_ref())?;
     file.add_attribute("sensor_sn", cal.sn.as_str())?;
 
     // CTD Section
@@ -343,14 +354,18 @@ fn write_results_to_netcdf(
 fn main() -> io::Result<()> {
     let args: Vec<String> = env::args().collect();
     if args.len() < 2 {
-        println!("Usage: cargo run -- <input_file> [--header]");
+        println!("Usage: cargo run -- <input_file> [--header] [--outdir <dir>]");
         return Ok(());
     }
 
-    let input_path = &args[1];
+    let input_path_str = &args[1];
     let header_only = args.contains(&"--header".to_string());
+    let outdir_arg = args
+        .iter()
+        .position(|x| x == "--outdir")
+        .and_then(|i| args.get(i + 1));
 
-    let mut file = File::open(input_path)?;
+    let mut file = File::open(input_path_str)?;
     let mut buffer = Vec::new();
     file.read_to_end(&mut buffer)?;
 
@@ -421,11 +436,60 @@ fn main() -> io::Result<()> {
         }
     }
 
-    if !ctd_list.is_empty() {
-        write_results_to_netcdf("processed_ctd.nc", &processor.cal, ctd_list, gps_list)
-            .expect("NetCDF Write Failed");
-        println!("Success. Processed CTD and GPS data.");
+    // Check for computer clock drift
+    if !gps_list.is_empty() {
+        let mut total_drift = 0.0;
+        for rec in &gps_list {
+            total_drift += rec.time - rec.nmea_time;
+        }
+        let avg_drift = total_drift / gps_list.len() as f64;
+
+        println!("--- Clock health check ---");
+        println!(
+            "Average clock drift (computer - GPS): {:.3} seconds",
+            avg_drift
+        );
+
+        if avg_drift.abs() > 1.0 {
+            println!(
+                "Warning: Significant clock drift detected (> 1s). Check computer NTP settings."
+            );
+        } else {
+            println!("Clocks are well synchronized.");
+        }
+        println!("---------------------------");
     }
 
+    if !ctd_list.is_empty() {
+        let input_path = Path::new(input_path_str);
+        let stem = input_path.file_stem().unwrap_or_default();
+        let mut output_path = PathBuf::new();
+
+        if let Some(dir) = outdir_arg {
+            // If user provided a directory, use it
+            output_path.push(dir);
+            // Ensure the directory exists
+            if !output_path.exists() {
+                let _ = std::fs::create_dir_all(&output_path)?;
+            }
+            output_path.push(stem);
+            output_path.set_extension("nc");
+        } else {
+            // Default: Same directory as input; replace .modraw with .nc in the current location
+            output_path = input_path.with_extension("nc");
+        }
+
+        match write_results_to_netcdf(&output_path, &processor.cal, ctd_list, gps_list) {
+            Ok(_) => println!("Success: Data written to {}", output_path.display()),
+            Err(e) => {
+                eprintln!("Error: Could not write NetCDF file.");
+                eprintln!("Details: {}", e);
+                eprintln!(
+                    "Hint: Is '{}' open in another program?",
+                    output_path.display()
+                );
+            }
+        }
+    }
     Ok(())
 }
