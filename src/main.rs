@@ -1,4 +1,5 @@
 use regex::bytes::Regex;
+use std::collections::HashMap;
 use std::env;
 use std::fs::File;
 use std::io::{self, Read};
@@ -34,6 +35,14 @@ pub struct Calibration {
     pub ptempa1: f64,
     pub ptempa2: f64,
     pub poffset: f64,
+}
+
+///Container for header meta data, including CTD calibration coefficients.
+pub struct HeaderMetadata {
+    pub cal: Calibration,
+    pub extra: HashMap<String, String>,
+    pub cruise: String,
+    pub project: String,
 }
 
 /// Container for all data streams extracted from the modraw file.
@@ -97,12 +106,7 @@ impl Processor {
     }
 
     /// Orchestrator: Scans the buffer and extracts all known record types.
-    fn process_all(
-        &self,
-        buffer: &[u8],
-        h_idx: usize,
-        header_offset: f64,
-    ) -> Dataset {
+    fn process_all(&self, buffer: &[u8], h_idx: usize, header_offset: f64) -> Dataset {
         let mut ctd = Vec::new();
         let mut gps = Vec::new();
 
@@ -116,7 +120,11 @@ impl Processor {
             let rec_size = 40;
             let p_len = payload.len();
             if p_len > 28 {
-                let offset = if (p_len - 28) % rec_size == 39 { 27 } else { 28 };
+                let offset = if (p_len - 28) % rec_size == 39 {
+                    27
+                } else {
+                    28
+                };
                 let end = if p_len > 11 { p_len - 11 } else { p_len };
                 for chunk in payload[offset..end].chunks_exact(rec_size) {
                     let ts_hex = std::str::from_utf8(&chunk[0..16]).unwrap_or("0");
@@ -133,7 +141,11 @@ impl Processor {
             let full_match = caps.get(0).unwrap();
             let start_in_subset = full_match.start();
 
-            let ts_start = if start_in_subset >= 10 { start_in_subset - 10 } else { 0 };
+            let ts_start = if start_in_subset >= 10 {
+                start_in_subset - 10
+            } else {
+                0
+            };
             let ts_bytes = &buffer[h_idx + ts_start..h_idx + start_in_subset];
             let ts_str = std::str::from_utf8(ts_bytes).unwrap_or("0");
             let laptop_ts_raw = ts_str.parse::<f64>().unwrap_or(0.0);
@@ -143,9 +155,9 @@ impl Processor {
             }
         }
 
-        Dataset { ctd, gps }  // Return in Dataset structure
+        Dataset { ctd, gps } // Return in Dataset structure
     }
-        
+
     /// Converts raw hex bytes into physical units.
     /// Note: `pt_raw` is "Pressure Temperature," used to compensate the pressure sensor.
     fn parse_ctd_chunk(&self, chunk: &[u8], unix_ts: f64) -> Option<CtdRecord> {
@@ -295,13 +307,13 @@ fn get_header_offset(header: &str) -> f64 {
             continue;
         }
         let lower = trimmed.to_lowercase();
-        if lower.contains("offset_time") {
-            if let Some(val_part) = trimmed.split('=').nth(1) {
-                // Clean up spaces
-                let cleaned = val_part.trim();
-                if let Ok(val) = cleaned.parse::<f64>() {
-                    return val;
-                }
+        if lower.contains("offset_time")
+            && let Some(val_part) = trimmed.split('=').nth(1)
+        {
+            // Clean up spaces
+            let cleaned = val_part.trim();
+            if let Ok(val) = cleaned.parse::<f64>() {
+                return val;
             }
         }
     }
@@ -471,8 +483,12 @@ fn main() -> io::Result<()> {
     // }
     // Drift Health Check
     if !data.gps.is_empty() {
-        let avg_drift = data.gps.iter().map(|r| r.time - r.nmea_time).sum::<f64>() / data.gps.len() as f64;
-        println!("--- Clock health check ---\nAvg drift: {:.3}s\n---------------------------", avg_drift);
+        let avg_drift =
+            data.gps.iter().map(|r| r.time - r.nmea_time).sum::<f64>() / data.gps.len() as f64;
+        println!(
+            "--- Clock health check ---\nAvg drift: {:.3}s\n---------------------------",
+            avg_drift
+        );
     }
 
     if !data.ctd.is_empty() {
