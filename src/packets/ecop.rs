@@ -52,7 +52,7 @@ mod tests {
     use crate::framer::BinaryFramer;
 
     const FCTD_FIXTURE: &[u8] =
-        include_bytes!("../../fctd_motive/FCTD25_12_05_095354.modraw");
+        include_bytes!("../../tests/fixtures/fctd_mini.modraw");
 
     /// First $ECOP from the FCTD fixture has a 28-byte ASCII payload.
     #[test]

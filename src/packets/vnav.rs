@@ -62,7 +62,7 @@ mod tests {
     use crate::framer::NmeaScanner;
 
     const FCTD_FIXTURE: &[u8] =
-        include_bytes!("../../fctd_motive/FCTD25_12_05_095354.modraw");
+        include_bytes!("../../tests/fixtures/fctd_mini.modraw");
 
     /// First $VNMAR from the FCTD fixture:
     /// $VNMAR,+00.3047,-00.0990,-00.0217,-03.896,-04.507,+08.428,

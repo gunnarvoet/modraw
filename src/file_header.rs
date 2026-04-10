@@ -179,9 +179,9 @@ fn find_subslice(haystack: &[u8], needle: &[u8]) -> Option<usize> {
 mod tests {
     use super::*;
 
-    const MODSOM_FIXTURE: &[u8] = include_bytes!("../raw/modsom_0.modraw");
+    const MODSOM_FIXTURE: &[u8] = include_bytes!("../tests/fixtures/modsom_mini.modraw");
     const FCTD_FIXTURE: &[u8] =
-        include_bytes!("../fctd_motive/FCTD25_12_05_095354.modraw");
+        include_bytes!("../tests/fixtures/fctd_mini.modraw");
 
     /// modsom files start directly at `$SOM3` — the detector must report
     /// "no text header" without error.

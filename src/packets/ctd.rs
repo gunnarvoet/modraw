@@ -235,7 +235,7 @@ mod tests {
     use crate::framer::BinaryFramer;
 
     const FCTD_FIXTURE: &[u8] =
-        include_bytes!("../../fctd_motive/FCTD25_12_05_095354.modraw");
+        include_bytes!("../../tests/fixtures/fctd_mini.modraw");
 
     /// Build the SBE49 calibration from the FCTD $DCAL packet.
     fn fctd_calibration() -> SbeCalibration {

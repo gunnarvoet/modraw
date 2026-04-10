@@ -223,9 +223,9 @@ mod tests {
     use super::*;
     use crate::framer::BinaryFramer;
 
-    const MODSOM_FIXTURE: &[u8] = include_bytes!("../raw/modsom_0.modraw");
+    const MODSOM_FIXTURE: &[u8] = include_bytes!("../tests/fixtures/modsom_mini.modraw");
     const FCTD_FIXTURE: &[u8] =
-        include_bytes!("../fctd_motive/FCTD25_12_05_095354.modraw");
+        include_bytes!("../tests/fixtures/fctd_mini.modraw");
 
     /// Pull the first `$SOM3` packet out of a fixture using the real
     /// framer, then parse its payload.

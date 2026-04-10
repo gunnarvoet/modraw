@@ -211,7 +211,7 @@ mod tests {
     use crate::framer::NmeaScanner;
 
     const FCTD_FIXTURE: &[u8] =
-        include_bytes!("../../fctd_motive/FCTD25_12_05_095354.modraw");
+        include_bytes!("../../tests/fixtures/fctd_mini.modraw");
 
     fn first_gpgga(buf: &[u8]) -> NmeaSentence<'_> {
         for s in NmeaScanner::new(buf) {

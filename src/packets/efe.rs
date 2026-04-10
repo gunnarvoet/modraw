@@ -211,7 +211,7 @@ mod tests {
     use super::*;
     use crate::framer::BinaryFramer;
 
-    const MODSOM_FIXTURE: &[u8] = include_bytes!("../../raw/modsom_0.modraw");
+    const MODSOM_FIXTURE: &[u8] = include_bytes!("../../tests/fixtures/modsom_mini.modraw");
 
     /// Pull the first `$EFE4` packet out of the modsom fixture.
     fn first_efe4_packet(buf: &[u8]) -> (Vec<u8>, u64) {

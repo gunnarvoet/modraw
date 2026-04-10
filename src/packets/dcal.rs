@@ -177,7 +177,7 @@ mod tests {
     use crate::framer::BinaryFramer;
 
     const FCTD_FIXTURE: &[u8] =
-        include_bytes!("../../fctd_motive/FCTD25_12_05_095354.modraw");
+        include_bytes!("../../tests/fixtures/fctd_mini.modraw");
 
     /// Pull the first `$DCAL` packet out of the FCTD fixture.
     ///
