@@ -111,6 +111,77 @@ pub fn decode_efe4(
     Ok(records)
 }
 
+/// Decode a single `$EFE4` packet directly into columnar [`EfeData`]
+/// buffers, avoiding per-record `Vec<u32>` allocations.
+///
+/// On the first call (when `efe_data` is empty), `n_channels` is stored
+/// in `efe_data.n_channels`. Subsequent calls assert consistency.
+pub fn decode_efe4_into(
+    packet: &Packet<'_>,
+    n_channels: u32,
+    kind: TimestampKind,
+    offset_time: Option<f64>,
+    efe_data: &mut crate::netcdf_writer::EfeData,
+) -> Result<()> {
+    if &packet.marker != b"EFE4" {
+        return Err(ModrawError::InvalidPayload {
+            marker: format!("${}", String::from_utf8_lossy(&packet.marker)),
+            reason: "expected marker $EFE4".to_string(),
+        });
+    }
+    if n_channels == 0 {
+        return Err(ModrawError::InvalidPayload {
+            marker: "$EFE4".to_string(),
+            reason: "n_channels must be > 0".to_string(),
+        });
+    }
+
+    let n_ch = n_channels as usize;
+
+    // Set or verify channel count.
+    if efe_data.is_empty() {
+        efe_data.n_channels = n_ch;
+    } else {
+        debug_assert_eq!(
+            efe_data.n_channels, n_ch,
+            "n_channels changed mid-stream: was {}, now {}",
+            efe_data.n_channels, n_ch
+        );
+    }
+
+    let rec_size = TIMESTAMP_LEN + SAMPLE_LEN * n_ch;
+    let expected = RECS_PER_BLOCK * rec_size;
+    if packet.payload.len() != expected {
+        return Err(ModrawError::InvalidPayload {
+            marker: "$EFE4".to_string(),
+            reason: format!(
+                "payload length {} != expected {} ({} records × {} bytes)",
+                packet.payload.len(),
+                expected,
+                RECS_PER_BLOCK,
+                rec_size
+            ),
+        });
+    }
+
+    for r in 0..RECS_PER_BLOCK {
+        let rec = &packet.payload[r * rec_size..(r + 1) * rec_size];
+        let ts_bytes: [u8; 8] = rec[..TIMESTAMP_LEN].try_into().unwrap();
+        let ts_ms = u64::from_le_bytes(ts_bytes);
+        efe_data.times.push(seconds_since_epoch(ts_ms, kind, offset_time));
+
+        for c in 0..n_ch {
+            let off = TIMESTAMP_LEN + c * SAMPLE_LEN;
+            let b0 = rec[off] as u32;
+            let b1 = rec[off + 1] as u32;
+            let b2 = rec[off + 2] as u32;
+            efe_data.counts.push((b0 << 16) | (b1 << 8) | b2);
+        }
+    }
+
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -254,5 +325,32 @@ mod tests {
         .unwrap();
         // 2.5 s uptime + 1_735_689_601 s offset.
         assert_eq!(records[0].time_s, 1_735_689_603.5);
+    }
+
+    /// `decode_efe4_into` produces identical results to `decode_efe4`.
+    #[test]
+    fn decode_into_matches_decode() {
+        use crate::netcdf_writer::EfeData;
+
+        let (payload, _) = first_efe4_packet(MODSOM_FIXTURE);
+        let pkt = Packet {
+            marker: *b"EFE4",
+            timestamp_ms: 0,
+            laptop_ts_cs: None,
+            payload: &payload,
+        };
+
+        let records = decode_efe4(&pkt, 7, TimestampKind::Epoch, None).unwrap();
+
+        let mut efe_data = EfeData::default();
+        decode_efe4_into(&pkt, 7, TimestampKind::Epoch, None, &mut efe_data).unwrap();
+
+        assert_eq!(efe_data.len(), records.len());
+        assert_eq!(efe_data.n_channels, 7);
+        for (i, rec) in records.iter().enumerate() {
+            assert_eq!(efe_data.times[i], rec.time_s);
+            let start = i * 7;
+            assert_eq!(&efe_data.counts[start..start + 7], &rec.counts[..]);
+        }
     }
 }

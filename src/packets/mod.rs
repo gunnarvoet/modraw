@@ -19,7 +19,7 @@ pub use altimeter::{AltRecord, IsapRecord, decode_alt, decode_isap};
 pub use ctd::{CtdRecord, decode_sb41, decode_sb49};
 pub use dcal::{SbeCalibration, decode_dcal, parse_cal_text};
 pub use ecop::{EcopRecord, decode_ecop};
-pub use efe::{EfeRecord, decode_efe4};
+pub use efe::{EfeRecord, decode_efe4, decode_efe4_into};
 pub use gps::{
     GllRecord, GpsRecord, RmcRecord, VtgRecord, ZdaRecord, decode_gpgga, decode_gpgll, decode_gprmc,
     decode_gpvtg, decode_gpzda,

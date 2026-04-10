@@ -24,9 +24,39 @@ use std::path::Path;
 
 use crate::error::Result;
 use crate::file_header::FileHeader;
-use crate::packets::{CtdRecord, EcopRecord, EfeRecord, GpsRecord, SbeCalibration, VnavRecord};
+use crate::packets::{CtdRecord, EcopRecord, GpsRecord, SbeCalibration, VnavRecord};
 use crate::packets::altimeter::{AltRecord, IsapRecord};
 use crate::setup::MetaData;
+
+/// Columnar storage for EFE data — zero per-record heap allocation.
+///
+/// Timestamps are stored in a flat `Vec<f64>` and ADC counts in a flat
+/// row-major `Vec<u32>` with stride `n_channels`. This layout eliminates
+/// the per-record `Vec<u32>` allocation that dominated parse time, and
+/// allows the NetCDF writer to emit `efe_counts` in a single bulk call
+/// instead of 32M+ individual C FFI calls.
+#[derive(Debug, Default, Clone)]
+pub struct EfeData {
+    /// Epoch timestamps, one per record.
+    pub times: Vec<f64>,
+    /// Flat row-major ADC counts: `times.len() * n_channels` elements.
+    pub counts: Vec<u32>,
+    /// Number of ADC channels (stride for `counts`). Set by the first
+    /// [`decode_efe4_into`](crate::packets::efe::decode_efe4_into) call.
+    pub n_channels: usize,
+}
+
+impl EfeData {
+    /// Number of EFE records (one per timestamp).
+    pub fn len(&self) -> usize {
+        self.times.len()
+    }
+
+    /// Returns `true` when no records have been decoded.
+    pub fn is_empty(&self) -> bool {
+        self.times.is_empty()
+    }
+}
 
 /// All decoded sections from a `.modraw` file, ready for netCDF output.
 ///
@@ -39,8 +69,8 @@ pub struct Dataset {
     pub metadata: Option<MetaData>,
     /// `$DCAL` SBE49 calibration (for `sensor_sn` attribute).
     pub calibration: Option<SbeCalibration>,
-    /// Decoded `$EFE4` records (one entry per sample, 80 per block).
-    pub efe: Vec<EfeRecord>,
+    /// Decoded `$EFE4` records in columnar layout.
+    pub efe: EfeData,
     /// Decoded `$SB49` / `$SB41` CTD records.
     pub ctd: Vec<CtdRecord>,
     /// Decoded `$GPGGA` / `$INGGA` GPS records.
@@ -92,8 +122,15 @@ pub fn write_netcdf<P: AsRef<Path>>(path: P, ds: &Dataset) -> Result<()> {
 
     // ── EFE section ────────────────────────────────────────────────
     if !ds.efe.is_empty() {
+        if ds.efe.n_channels == 0 {
+            return Err(crate::error::ModrawError::InvalidPayload {
+                marker: "$EFE4".to_string(),
+                reason: "EfeData has records but n_channels == 0".to_string(),
+            });
+        }
+
         let n_records = ds.efe.len();
-        let n_channels = ds.efe[0].counts.len();
+        let n_channels = ds.efe.n_channels;
 
         file.add_dimension("efe_time", n_records)?;
         file.add_dimension("efe_channel", n_channels)?;
@@ -104,20 +141,16 @@ pub fn write_netcdf<P: AsRef<Path>>(path: P, ds: &Dataset) -> Result<()> {
             file.add_attribute("efe_channel_names", names.as_str())?;
         }
 
-        // efe_time — 1D f64
+        // efe_time — 1D f64, single bulk write
         let mut v_time = file.add_variable::<f64>("efe_time", &["efe_time"])?;
         v_time.put_attribute("units", "seconds since 1970-01-01 00:00:00")?;
-        let times: Vec<f64> = ds.efe.iter().map(|r| r.time_s).collect();
-        v_time.put_values(&times, ..)?;
+        v_time.put_values(&ds.efe.times, ..)?;
 
-        // efe_counts — 2D u32 (efe_time, efe_channel)
+        // efe_counts — 2D u32 (efe_time, efe_channel), single bulk write
         let mut v_counts =
             file.add_variable::<u32>("efe_counts", &["efe_time", "efe_channel"])?;
         v_counts.put_attribute("long_name", "raw ADC counts")?;
-        // Write one row at a time — simple and avoids Extents conversion issues.
-        for (i, rec) in ds.efe.iter().enumerate() {
-            v_counts.put_values(&rec.counts, (i, ..))?;
-        }
+        v_counts.put_values(&ds.efe.counts, ..)?;
     }
 
     // ── CTD section (backward-compatible variable names) ─────────
@@ -221,7 +254,6 @@ pub fn write_netcdf<P: AsRef<Path>>(path: P, ds: &Dataset) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::packets::EfeRecord;
 
     /// Round-trip: write a small EFE dataset, read it back and verify.
     #[test]
@@ -245,16 +277,11 @@ mod tests {
                 channels: vec!["t1".into(), "s1".into(), "a1".into()],
                 recs_per_block: 80,
             }),
-            efe: vec![
-                EfeRecord {
-                    time_s: 1000.0,
-                    counts: vec![100, 200, 300],
-                },
-                EfeRecord {
-                    time_s: 1001.0,
-                    counts: vec![110, 210, 310],
-                },
-            ],
+            efe: EfeData {
+                times: vec![1000.0, 1001.0],
+                counts: vec![100, 200, 300, 110, 210, 310],
+                n_channels: 3,
+            },
             ..Default::default()
         };
 
@@ -317,10 +344,11 @@ mod tests {
         let ds = Dataset {
             file_header: None,
             metadata: None,
-            efe: vec![EfeRecord {
-                time_s: 42.0,
+            efe: EfeData {
+                times: vec![42.0],
                 counts: vec![1],
-            }],
+                n_channels: 1,
+            },
             ..Default::default()
         };
         write_netcdf(&path, &ds).unwrap();

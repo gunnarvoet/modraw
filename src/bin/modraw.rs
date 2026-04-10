@@ -7,11 +7,12 @@
 
 use clap::{Parser, Subcommand};
 use rust_modraw::{
-    BinaryFramer, Dataset, ModrawError, NmeaScanner, TimestampKind, decode_ecop, decode_efe4,
+    BinaryFramer, Dataset, ModrawError, NmeaScanner, TimestampKind, decode_ecop, decode_efe4_into,
     decode_gpgga, decode_sb49, decode_vnmar, file_header, marker_census, parse_som3,
     packets::decode_dcal, write_netcdf,
 };
 use std::path::PathBuf;
+use std::time::Instant;
 
 #[derive(Parser)]
 #[command(
@@ -195,7 +196,9 @@ fn cmd_convert(
     let mut cal = None;
     let mut offset_time = None;
 
-    for path in &files {
+    let t_parse = Instant::now();
+
+    for (file_idx, path) in files.iter().enumerate() {
         let buf = std::fs::read(path)?;
 
         // Parse file header (take the first one found across files).
@@ -224,11 +227,14 @@ fn cmd_convert(
                     }
                 }
                 b"EFE4" => {
-                    if let Some(m) = &meta
-                        && let Ok(recs) =
-                            decode_efe4(&pkt, m.n_channels, TimestampKind::Epoch, None)
-                    {
-                        ds.efe.extend(recs);
+                    if let Some(m) = &meta {
+                        let _ = decode_efe4_into(
+                            &pkt,
+                            m.n_channels,
+                            TimestampKind::Epoch,
+                            None,
+                            &mut ds.efe,
+                        );
                     }
                 }
                 b"SB49" => {
@@ -245,6 +251,23 @@ fn cmd_convert(
                 }
                 _ => {}
             }
+        }
+
+        // Pre-allocate after first file gives us metadata + file size info.
+        if file_idx == 0
+            && let Some(m) = &meta
+        {
+            let n_ch = m.n_channels as usize;
+            let bytes_per_efe_frame = 37 + (80 * (8 + 3 * n_ch));
+            let total_bytes: usize = files
+                .iter()
+                .map(|f| std::fs::metadata(f).map(|m| m.len() as usize).unwrap_or(0))
+                .sum();
+            let estimated_records = total_bytes / bytes_per_efe_frame * 80;
+            ds.efe.times.reserve(estimated_records.saturating_sub(ds.efe.len()));
+            ds.efe.counts.reserve(
+                (estimated_records * n_ch).saturating_sub(ds.efe.counts.len()),
+            );
         }
 
         // Walk NMEA sentences for GPS and VNAV.
@@ -273,6 +296,8 @@ fn cmd_convert(
         );
     }
 
+    let parse_elapsed = t_parse.elapsed();
+
     if meta.is_none() {
         eprintln!("warning: no $SOM3 setup packet found in any input file; EFE data will be empty");
     }
@@ -296,11 +321,19 @@ fn cmd_convert(
         }
     };
 
+    let t_write = Instant::now();
     write_netcdf(&output_path, &ds)?;
+    let write_elapsed = t_write.elapsed();
 
     let n_efe = ds.efe.len();
     let n_ctd = ds.ctd.len();
     let n_gps = ds.gps.len();
+    eprintln!(
+        "  parsed {} file(s) in {:.1}s, wrote NetCDF in {:.1}s",
+        files.len(),
+        parse_elapsed.as_secs_f64(),
+        write_elapsed.as_secs_f64()
+    );
     println!(
         "Wrote {} from {} file(s) (EFE: {n_efe}, CTD: {n_ctd}, GPS: {n_gps})",
         output_path.display(),
