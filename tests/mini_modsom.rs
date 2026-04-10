@@ -2,7 +2,7 @@
 //!
 //! This test runs as part of `cargo test` (no `#[ignore]`).
 
-use rust_modraw::{
+use modraw::{
     BinaryFramer, TimestampKind, decode_efe4, file_header::detect_and_parse, parse_som3,
 };
 

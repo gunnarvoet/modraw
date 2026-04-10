@@ -1,4 +1,4 @@
-//! Error type for the `rust_modraw` library.
+//! Error type for the `modraw` library.
 //!
 //! Every parser and decoder returns `Result<_, ModrawError>`. Variants are
 //! intentionally coarse — the binary format is well-defined enough that most

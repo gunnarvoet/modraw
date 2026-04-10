@@ -6,7 +6,7 @@
 //! cargo test --test smoke_fctd -- --ignored
 //! ```
 
-use rust_modraw::{
+use modraw::{
     BinaryFramer, NmeaScanner, TimestampKind, decode_efe4, decode_gpgga, decode_sb49,
     file_header::detect_and_parse, packets::decode_dcal, parse_som3,
 };

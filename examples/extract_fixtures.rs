@@ -8,8 +8,8 @@
 //!   tests/fixtures/modsom_mini.modraw   (~8 KB)
 //!   tests/fixtures/fctd_mini.modraw     (~15 KB)
 
-use rust_modraw::framer::{BinaryFramer, NmeaScanner, Packet, NmeaSentence, T_PREFIX_LEN};
-use rust_modraw::file_header;
+use modraw::framer::{BinaryFramer, NmeaScanner, Packet, NmeaSentence, T_PREFIX_LEN};
+use modraw::file_header;
 use std::collections::HashSet;
 use std::fs;
 use std::path::Path;

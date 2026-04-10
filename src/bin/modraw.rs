@@ -6,7 +6,7 @@
 //! - `convert` — decode a `.modraw` file and write a NetCDF `.nc` file
 
 use clap::{Parser, Subcommand};
-use rust_modraw::{
+use modraw::{
     BinaryFramer, Dataset, ModrawError, NmeaScanner, TimestampKind, decode_ecop, decode_efe4_into,
     decode_gpgga, decode_sb49, decode_vnmar, file_header, marker_census, parse_som3,
     packets::decode_dcal, write_netcdf,

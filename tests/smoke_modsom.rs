@@ -7,7 +7,7 @@
 //! cargo test --test smoke_modsom -- --ignored
 //! ```
 
-use rust_modraw::{
+use modraw::{
     BinaryFramer, FileHeader, MetaData, TimestampKind, decode_efe4, file_header::detect_and_parse,
     parse_som3,
 };
@@ -65,7 +65,7 @@ fn smoke_modsom_end_to_end() {
     let mut total_records: usize = 0;
     for &(s, e) in &efe_packets {
         let payload = &MODSOM_FIXTURE[s..e];
-        let pkt = rust_modraw::Packet {
+        let pkt = modraw::Packet {
             marker: *b"EFE4",
             timestamp_ms: 0,
             laptop_ts_cs: None,

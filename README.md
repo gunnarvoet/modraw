@@ -1,4 +1,4 @@
-# rust_modraw
+# modraw
 
 Rust reader and converter for `.modraw` binary files from the EPSI / FCTD
 oceanographic instrument family.
@@ -117,15 +117,15 @@ Global attributes include file header fields (`cruise`, `vessel`, `survey`,
 
 ## Library usage
 
-The crate is split into a library (`rust_modraw`) and a binary (`modraw`). The
+The crate is split into a library (`modraw`) and a binary (`modraw`). The
 library exposes the framer, all packet decoders, and the NetCDF writer so they
 can be used independently:
 
 ```rust
-use rust_modraw::{BinaryFramer, NmeaScanner, Dataset, write_netcdf};
-use rust_modraw::{parse_som3, decode_efe4, decode_sb49, decode_dcal};
-use rust_modraw::{decode_gpgga, decode_vnmar, decode_ecop};
-use rust_modraw::{TimestampKind, file_header};
+use modraw::{BinaryFramer, NmeaScanner, Dataset, write_netcdf};
+use modraw::{parse_som3, decode_efe4, decode_sb49, decode_dcal};
+use modraw::{decode_gpgga, decode_vnmar, decode_ecop};
+use modraw::{TimestampKind, file_header};
 ```
 
 ## Supported packet types
@@ -163,7 +163,7 @@ cargo clippy --all-targets -- -D warnings
 
 ## Package structure
 
-The crate is split into a library (`rust_modraw`) and a CLI binary (`modraw`).
+The crate is split into a library (`modraw`) and a CLI binary (`modraw`).
 Data flows through four stages:
 
 ```

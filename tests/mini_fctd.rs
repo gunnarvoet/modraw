@@ -2,13 +2,13 @@
 //!
 //! This test runs as part of `cargo test` (no `#[ignore]`).
 
-use rust_modraw::{
+use modraw::{
     BinaryFramer, NmeaScanner, TimestampKind, decode_efe4, decode_gpgga, decode_gpgll,
     decode_gprmc, decode_gpvtg, decode_gpzda, decode_sb49, decode_vnmar,
     file_header::detect_and_parse, packets::decode_dcal, packets::decode_ecop, parse_som3,
 };
 
-const FIXTURE: &[u8] = include_bytes!("fixtures/fctd_mini.modraw");
+static FIXTURE: &[u8] = include_bytes!("fixtures/fctd_mini.modraw");
 
 #[test]
 fn header_fields() {
