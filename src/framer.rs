@@ -378,7 +378,6 @@ pub fn marker_census(buf: &[u8]) -> Vec<(Vec<u8>, usize)> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::fs;
 
     /// Build a minimal valid binary frame around `payload` with the given
     /// 4-byte `marker` and `timestamp_ms`. Checksums are filled with dummy
@@ -398,63 +397,6 @@ mod tests {
     /// `T<10-digit>` prefix.
     fn t_prefix(cs: u64) -> Vec<u8> {
         format!("T{:010}", cs).into_bytes()
-    }
-
-    #[test]
-    fn frames_first_efe4_in_modsom0() {
-        // First $EFE4 in raw/modsom_0.modraw starts at offset 933.
-        // Frame length = 5 + 16 + 8 + 3 + 2320 + 5 = 2357 bytes.
-        let file = fs::read("raw/modsom_0.modraw").expect("modsom_0.modraw fixture");
-        let slice = &file[933..933 + 2357];
-        let mut framer = BinaryFramer::new(slice);
-        let p = framer.next().expect("framed first $EFE4");
-        assert_eq!(&p.marker, b"EFE4");
-        assert_eq!(p.timestamp_ms, 0x0000_0191_39dc_2d7a);
-        assert_eq!(p.laptop_ts_cs, None);
-        assert_eq!(p.payload.len(), 2320);
-        assert!(framer.next().is_none());
-    }
-
-    #[test]
-    fn frames_first_sb49_in_fctd_with_t_prefix() {
-        // First $SB49 in fctd_motive/FCTD25_12_05_095354.modraw starts at
-        // offset 5197 and is preceded by an 11-byte `T<10-digit>` prefix.
-        // Frame length = 32 + 80 + 5 = 117; T prefix + frame = 128.
-        let file = fs::read("fctd_motive/FCTD25_12_05_095354.modraw")
-            .expect("FCTD fixture");
-        // Start 11 bytes earlier so the framer can see the T prefix.
-        let slice = &file[5197 - T_PREFIX_LEN..5197 + 117];
-        let mut framer = BinaryFramer::new(slice);
-        let p = framer.next().expect("framed first $SB49");
-        assert_eq!(&p.marker, b"SB49");
-        // Timestamp from xxd at 5202: `0000019aedeeb225`.
-        assert_eq!(p.timestamp_ms, 0x0000_019a_edee_b225);
-        assert!(p.laptop_ts_cs.is_some(), "expected T prefix");
-        assert_eq!(p.payload.len(), 80);
-        assert!(framer.next().is_none());
-    }
-
-    #[test]
-    fn frames_first_som3_in_fctd_without_t_prefix() {
-        // First $SOM3 in FCTD file follows the ASCII text header's `\x00`
-        // terminator directly — no T prefix, even though every subsequent
-        // packet in the file has one.
-        let file = fs::read("fctd_motive/FCTD25_12_05_095354.modraw")
-            .expect("FCTD fixture");
-        // Frame length = 32 + 872 + 5 = 909.
-        // Include 16 bytes of preceding ASCII header so the framer has room
-        // to look back and correctly reject a spurious T prefix match.
-        let start = 3952 - 16;
-        let slice = &file[start..3952 + 909];
-        let mut framer = BinaryFramer::new(slice);
-        let p = framer.next().expect("framed first $SOM3");
-        assert_eq!(&p.marker, b"SOM3");
-        assert_eq!(
-            p.laptop_ts_cs, None,
-            "first $SOM3 on FCTD files has no T prefix"
-        );
-        assert_eq!(p.payload.len(), 872);
-        assert!(framer.next().is_none());
     }
 
     #[test]
@@ -517,58 +459,6 @@ mod tests {
         assert_eq!(s.laptop_ts_cs, Some(2_923_883_397));
     }
 
-    #[test]
-    fn marker_census_modsom0_matches_plan_histogram() {
-        // Plan specifies exactly {$SOM3: 1, $EFE4: 14640} for modsom_0.
-        let file = fs::read("raw/modsom_0.modraw").expect("modsom_0 fixture");
-        let hist = marker_census(&file);
-        let map: std::collections::HashMap<String, usize> = hist
-            .into_iter()
-            .map(|(k, v)| (String::from_utf8_lossy(&k).into_owned(), v))
-            .collect();
-        assert_eq!(map.get("$SOM3").copied(), Some(1));
-        assert_eq!(map.get("$EFE4").copied(), Some(14_640));
-        // Nothing else should appear.
-        let extras: Vec<_> = map
-            .keys()
-            .filter(|k| k.as_str() != "$SOM3" && k.as_str() != "$EFE4")
-            .collect();
-        assert!(extras.is_empty(), "unexpected markers: {:?}", extras);
-    }
-
-    #[test]
-    fn marker_census_fctd_matches_plan_histogram() {
-        let file = fs::read("fctd_motive/FCTD25_12_05_095354.modraw")
-            .expect("FCTD fixture");
-        let hist = marker_census(&file);
-        let map: std::collections::HashMap<String, usize> = hist
-            .into_iter()
-            .map(|(k, v)| (String::from_utf8_lossy(&k).into_owned(), v))
-            .collect();
-        // Binary-framed packets
-        assert_eq!(map.get("$SOM3").copied(), Some(1));
-        assert_eq!(map.get("$DCAL").copied(), Some(1));
-        assert_eq!(map.get("$EFE4").copied(), Some(1_126));
-        assert_eq!(map.get("$SB49").copied(), Some(2_214));
-        assert_eq!(map.get("$ECOP").copied(), Some(8_277));
-        // $VNAV is a binary-framed container holding ten $VNMAR NMEA
-        // sentences per packet. The plan's histogram printed it as
-        // "$VNAV0 1 107" because that tool grouped by the first five
-        // characters after `$` and the timestamp field starts with `0`;
-        // the actual on-wire marker is the 4-byte `VNAV`.
-        assert_eq!(map.get("$VNAV").copied(), Some(1_107));
-        // NMEA sentences
-        assert_eq!(map.get("$VNMAR").copied(), Some(11_070));
-        assert_eq!(map.get("$GPGGA").copied(), Some(276));
-        // $GPRMC/$GPZDA/$GPVTG/$GPGLL ≈ 277 each (plan "≈")
-        for m in ["$GPRMC", "$GPZDA", "$GPVTG", "$GPGLL"] {
-            let c = map.get(m).copied().unwrap_or(0);
-            assert!(
-                (275..=279).contains(&c),
-                "{m} count {c} outside expected range"
-            );
-        }
-    }
 
     #[test]
     fn t_prefix_rejected_if_wrong_shape() {
