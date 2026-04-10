@@ -53,9 +53,9 @@ enum Command {
     },
 }
 
-fn main() -> Result<(), ModrawError> {
+fn main() {
     let cli = Cli::parse();
-    match cli.command {
+    let result = match cli.command {
         Command::Dump { input } => cmd_dump(&input),
         Command::Header { input } => cmd_header(&input),
         Command::Convert {
@@ -64,6 +64,10 @@ fn main() -> Result<(), ModrawError> {
             outdir,
             output,
         } => cmd_convert(inputs, dir, outdir.as_deref(), output.as_deref()),
+    };
+    if let Err(e) = result {
+        eprintln!("Error: {e}");
+        std::process::exit(1);
     }
 }
 
@@ -320,6 +324,11 @@ fn cmd_convert(
             first.with_file_name(&nc_name)
         }
     };
+
+    // Remove stale output file so netcdf::create() starts from a clean slate.
+    if output_path.exists() {
+        std::fs::remove_file(&output_path)?;
+    }
 
     let t_write = Instant::now();
     write_netcdf(&output_path, &ds)?;
