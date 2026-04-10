@@ -36,13 +36,19 @@ enum Command {
         /// Path to a `.modraw` file.
         input: PathBuf,
     },
-    /// Decode a `.modraw` file and write a NetCDF `.nc` file.
+    /// Decode one or more `.modraw` files and write a NetCDF `.nc` file.
     Convert {
-        /// Path to a `.modraw` file.
-        input: PathBuf,
-        /// Output directory (default: same directory as input).
+        /// One or more `.modraw` files (processed in natural sort order).
+        inputs: Vec<PathBuf>,
+        /// Read all `.modraw` files from this directory.
+        #[arg(long, conflicts_with = "inputs")]
+        dir: Option<PathBuf>,
+        /// Output directory (default: same directory as first input).
         #[arg(long)]
         outdir: Option<PathBuf>,
+        /// Explicit output file path.
+        #[arg(short, long)]
+        output: Option<PathBuf>,
     },
 }
 
@@ -51,7 +57,12 @@ fn main() -> Result<(), ModrawError> {
     match cli.command {
         Command::Dump { input } => cmd_dump(&input),
         Command::Header { input } => cmd_header(&input),
-        Command::Convert { input, outdir } => cmd_convert(&input, outdir.as_deref()),
+        Command::Convert {
+            inputs,
+            dir,
+            outdir,
+            output,
+        } => cmd_convert(inputs, dir, outdir.as_deref(), output.as_deref()),
     }
 }
 
@@ -90,89 +101,199 @@ fn cmd_header(input: &PathBuf) -> Result<(), ModrawError> {
     Ok(())
 }
 
-fn cmd_convert(input: &PathBuf, outdir: Option<&std::path::Path>) -> Result<(), ModrawError> {
-    let buf = std::fs::read(input)?;
+// ---------------------------------------------------------------------------
+// Natural sort — ensures modsom_2 < modsom_10 regardless of shell glob order.
+// ---------------------------------------------------------------------------
 
-    // Parse header.
-    let file_header = file_header::detect_and_parse(&buf)?
-        .map(|p| p.header);
-    let offset_time = file_header
-        .as_ref()
-        .and_then(|h| h.offset_time);
+#[derive(Eq, PartialEq, Ord, PartialOrd)]
+enum NatSegment {
+    Text(String),
+    Num(u64),
+}
 
-    // Walk binary frames.
-    let mut ds = Dataset {
-        file_header,
-        ..Default::default()
-    };
-    let mut meta = None;
-    let mut cal = None;
-
-    for pkt in BinaryFramer::new(&buf) {
-        match &pkt.marker {
-            b"SOM3" => {
-                if meta.is_none() {
-                    let m = parse_som3(pkt.payload)?;
-                    ds.metadata = Some(m.clone());
-                    meta = Some(m);
+fn natural_sort_key(name: &str) -> Vec<NatSegment> {
+    let mut segs = Vec::new();
+    let mut chars = name.chars().peekable();
+    while let Some(&c) = chars.peek() {
+        if c.is_ascii_digit() {
+            let mut num = String::new();
+            while let Some(&d) = chars.peek() {
+                if d.is_ascii_digit() {
+                    num.push(d);
+                    chars.next();
+                } else {
+                    break;
                 }
             }
-            b"DCAL" => {
-                if cal.is_none() {
-                    let c = decode_dcal(&pkt)?;
-                    ds.calibration = Some(c.clone());
-                    cal = Some(c);
+            segs.push(NatSegment::Num(num.parse().unwrap_or(0)));
+        } else {
+            let mut text = String::new();
+            while let Some(&t) = chars.peek() {
+                if !t.is_ascii_digit() {
+                    text.push(t);
+                    chars.next();
+                } else {
+                    break;
                 }
             }
-            b"EFE4" => {
-                if let Some(m) = &meta
-                    && let Ok(recs) = decode_efe4(&pkt, m.n_channels, TimestampKind::Epoch, None)
-                {
-                    ds.efe.extend(recs);
-                }
-            }
-            b"SB49" => {
-                if let Some(c) = &cal
-                    && let Ok(recs) = decode_sb49(&pkt, c, TimestampKind::Epoch, None)
-                {
-                    ds.ctd.extend(recs);
-                }
-            }
-            m if m.starts_with(b"ECOP") => {
-                if let Ok(rec) = decode_ecop(&pkt, TimestampKind::Epoch, None) {
-                    ds.ecop.push(rec);
-                }
-            }
-            _ => {}
+            segs.push(NatSegment::Text(text));
         }
     }
+    segs
+}
 
-    // Walk NMEA sentences for GPS and VNAV.
-    if let Some(ot) = offset_time {
-        for s in NmeaScanner::new(&buf) {
-            match s.marker {
-                b"GPGGA" | b"INGGA" => {
-                    if let Some(rec) = decode_gpgga(&s, ot) {
-                        ds.gps.push(rec);
+fn natural_sort(paths: &mut [PathBuf]) {
+    paths.sort_by(|a, b| {
+        let ak = natural_sort_key(&a.file_name().unwrap_or_default().to_string_lossy());
+        let bk = natural_sort_key(&b.file_name().unwrap_or_default().to_string_lossy());
+        ak.cmp(&bk)
+    });
+}
+
+// ---------------------------------------------------------------------------
+// Input resolution — positional files or --dir, then natural sort.
+// ---------------------------------------------------------------------------
+
+fn resolve_inputs(
+    inputs: Vec<PathBuf>,
+    dir: Option<PathBuf>,
+) -> Result<Vec<PathBuf>, ModrawError> {
+    let mut files = if let Some(d) = dir {
+        std::fs::read_dir(&d)?
+            .filter_map(|e| e.ok())
+            .map(|e| e.path())
+            .filter(|p| p.extension().and_then(|e| e.to_str()) == Some("modraw"))
+            .collect::<Vec<_>>()
+    } else {
+        inputs
+    };
+
+    if files.is_empty() {
+        return Err(ModrawError::InvalidInput(
+            "no .modraw input files provided".into(),
+        ));
+    }
+
+    natural_sort(&mut files);
+    Ok(files)
+}
+
+// ---------------------------------------------------------------------------
+// Convert — multi-file stitching.
+// ---------------------------------------------------------------------------
+
+fn cmd_convert(
+    inputs: Vec<PathBuf>,
+    dir: Option<PathBuf>,
+    outdir: Option<&std::path::Path>,
+    output: Option<&std::path::Path>,
+) -> Result<(), ModrawError> {
+    let files = resolve_inputs(inputs, dir)?;
+
+    let mut ds = Dataset::default();
+    let mut meta = None;
+    let mut cal = None;
+    let mut offset_time = None;
+
+    for path in &files {
+        let buf = std::fs::read(path)?;
+
+        // Parse file header (take the first one found across files).
+        if ds.file_header.is_none()
+            && let Some(parsed) = file_header::detect_and_parse(&buf)?
+        {
+            offset_time = parsed.header.offset_time;
+            ds.file_header = Some(parsed.header);
+        }
+
+        // Walk binary frames.
+        for pkt in BinaryFramer::new(&buf) {
+            match &pkt.marker {
+                b"SOM3" => {
+                    if meta.is_none() {
+                        let m = parse_som3(pkt.payload)?;
+                        ds.metadata = Some(m.clone());
+                        meta = Some(m);
                     }
                 }
-                b"VNMAR" => {
-                    if let Some(rec) = decode_vnmar(&s) {
-                        ds.vnav.push(rec);
+                b"DCAL" => {
+                    if cal.is_none() {
+                        let c = decode_dcal(&pkt)?;
+                        ds.calibration = Some(c.clone());
+                        cal = Some(c);
+                    }
+                }
+                b"EFE4" => {
+                    if let Some(m) = &meta
+                        && let Ok(recs) =
+                            decode_efe4(&pkt, m.n_channels, TimestampKind::Epoch, None)
+                    {
+                        ds.efe.extend(recs);
+                    }
+                }
+                b"SB49" => {
+                    if let Some(c) = &cal
+                        && let Ok(recs) = decode_sb49(&pkt, c, TimestampKind::Epoch, None)
+                    {
+                        ds.ctd.extend(recs);
+                    }
+                }
+                m if m.starts_with(b"ECOP") => {
+                    if let Ok(rec) = decode_ecop(&pkt, TimestampKind::Epoch, None) {
+                        ds.ecop.push(rec);
                     }
                 }
                 _ => {}
             }
         }
+
+        // Walk NMEA sentences for GPS and VNAV.
+        if let Some(ot) = offset_time {
+            for s in NmeaScanner::new(&buf) {
+                match s.marker {
+                    b"GPGGA" | b"INGGA" => {
+                        if let Some(rec) = decode_gpgga(&s, ot) {
+                            ds.gps.push(rec);
+                        }
+                    }
+                    b"VNMAR" => {
+                        if let Some(rec) = decode_vnmar(&s) {
+                            ds.vnav.push(rec);
+                        }
+                    }
+                    _ => {}
+                }
+            }
+        }
+
+        eprintln!(
+            "  processed {} (EFE so far: {})",
+            path.display(),
+            ds.efe.len()
+        );
+    }
+
+    if meta.is_none() {
+        eprintln!("warning: no $SOM3 setup packet found in any input file; EFE data will be empty");
     }
 
     // Determine output path.
-    let output_path = if let Some(dir) = outdir {
-        std::fs::create_dir_all(dir)?;
-        dir.join(input.file_stem().unwrap_or_default())
-            .with_extension("nc")
+    let output_path = if let Some(explicit) = output {
+        explicit.to_path_buf()
     } else {
-        input.with_extension("nc")
+        let first = &files[0];
+        let stem = first.file_stem().unwrap_or_default().to_string_lossy();
+        let nc_name = if files.len() > 1 {
+            format!("{stem}_stitched.nc")
+        } else {
+            format!("{stem}.nc")
+        };
+        if let Some(dir) = outdir {
+            std::fs::create_dir_all(dir)?;
+            dir.join(&nc_name)
+        } else {
+            first.with_file_name(&nc_name)
+        }
     };
 
     write_netcdf(&output_path, &ds)?;
@@ -181,8 +302,43 @@ fn cmd_convert(input: &PathBuf, outdir: Option<&std::path::Path>) -> Result<(), 
     let n_ctd = ds.ctd.len();
     let n_gps = ds.gps.len();
     println!(
-        "Wrote {} (EFE: {n_efe}, CTD: {n_ctd}, GPS: {n_gps})",
-        output_path.display()
+        "Wrote {} from {} file(s) (EFE: {n_efe}, CTD: {n_ctd}, GPS: {n_gps})",
+        output_path.display(),
+        files.len()
     );
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn natural_sort_numeric_suffixes() {
+        let mut paths: Vec<PathBuf> = vec![
+            "modsom_10.modraw",
+            "modsom_2.modraw",
+            "modsom_1.modraw",
+            "modsom_0.modraw",
+            "modsom_27.modraw",
+        ]
+        .into_iter()
+        .map(PathBuf::from)
+        .collect();
+        natural_sort(&mut paths);
+        let names: Vec<_> = paths
+            .iter()
+            .map(|p| p.file_name().unwrap().to_str().unwrap())
+            .collect();
+        assert_eq!(
+            names,
+            vec![
+                "modsom_0.modraw",
+                "modsom_1.modraw",
+                "modsom_2.modraw",
+                "modsom_10.modraw",
+                "modsom_27.modraw",
+            ]
+        );
+    }
 }

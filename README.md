@@ -58,12 +58,24 @@ $ modraw header fctd_motive/FCTD25_12_05_095354.modraw
 
 ### `convert` -- decode to NetCDF
 
-Decode all packets and write a `.nc` file. Output goes to the same directory as
-the input by default, or to `--outdir` if specified.
+Decode all packets and write a `.nc` file. Accepts one or more input files, or
+`--dir` to process all `.modraw` files in a directory. When multiple files are
+given, they are processed in natural sort order and the `$SOM3` setup and `$DCAL`
+calibration from the first file carry forward to all subsequent files. This
+handles the common case where a recording session is split across numbered files
+and only the first file contains the setup packet.
 
 ```sh
+# Single file
 $ modraw convert fctd_motive/FCTD25_12_05_095354.modraw --outdir output/
-Wrote output/FCTD25_12_05_095354.nc (EFE: 90080, CTD: 4428, GPS: 276)
+Wrote output/FCTD25_12_05_095354.nc from 1 file(s) (EFE: 90080, CTD: 4428, GPS: 276)
+
+# Multiple files (stitched into one NetCDF)
+$ modraw convert raw/modsom_*.modraw --outdir output/
+Wrote output/modsom_0_stitched.nc from 28 file(s) (EFE: 32283040, CTD: 0, GPS: 0)
+
+# All .modraw files in a directory
+$ modraw convert --dir raw/ --outdir output/
 ```
 
 ## NetCDF output

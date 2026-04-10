@@ -31,6 +31,10 @@ pub enum ModrawError {
     /// Reached EOF while a decoder still expected more bytes.
     #[error("unexpected end of file while {0}")]
     UnexpectedEof(String),
+
+    /// User-supplied input is invalid (e.g. no files provided).
+    #[error("{0}")]
+    InvalidInput(String),
 }
 
 pub type Result<T> = std::result::Result<T, ModrawError>;
