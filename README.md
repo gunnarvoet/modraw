@@ -1,0 +1,165 @@
+# rust_modraw
+
+Rust reader and converter for `.modraw` binary files from the EPSI / FCTD
+oceanographic instrument family.
+
+This is a Rust port of the Matlab reader
+`MOD_fish_lib/EPSILOMETER/epsilib/mod_som_read_epsi_files_v4.m`. It parses
+the binary wire format, decodes every packet type present in the two reference
+fixtures, and writes the results to NetCDF.
+
+## Building
+
+Requires a working Rust toolchain (edition 2024) and the system NetCDF-C
+library.
+
+```sh
+# macOS
+brew install netcdf
+
+# Debian / Ubuntu
+sudo apt install libnetcdf-dev
+
+# Build
+cargo build --release
+```
+
+## CLI usage
+
+The `modraw` binary has three subcommands:
+
+### `dump` -- packet census
+
+Print a histogram of every binary marker found in a file.
+
+```sh
+$ modraw dump raw/modsom_0.modraw
+raw/modsom_0.modraw:
+  $EFE4      14640
+  $SOM3      1
+
+$ modraw dump fctd_motive/FCTD25_12_05_095354.modraw
+fctd_motive/FCTD25_12_05_095354.modraw:
+  $VNMAR     11070
+  $ECOP      8277
+  $SB49      2214
+  $EFE4      1126
+  ...
+```
+
+### `header` -- file header / metadata
+
+Print the ASCII text header (FCTD files) or the parsed `$SOM3` setup metadata
+(modsom files).
+
+```sh
+$ modraw header fctd_motive/FCTD25_12_05_095354.modraw
+```
+
+### `convert` -- decode to NetCDF
+
+Decode all packets and write a `.nc` file. Output goes to the same directory as
+the input by default, or to `--outdir` if specified.
+
+```sh
+$ modraw convert fctd_motive/FCTD25_12_05_095354.modraw --outdir output/
+Wrote output/FCTD25_12_05_095354.nc (EFE: 90080, CTD: 4428, GPS: 276)
+```
+
+## NetCDF output
+
+The converter writes the following sections (each skipped when empty):
+
+| Variable         | Dimension                 | Units / notes                        |
+|------------------|---------------------------|--------------------------------------|
+| `efe_time`       | `efe_time`                | seconds since 1970-01-01 00:00:00    |
+| `efe_counts`     | `(efe_time, efe_channel)` | raw ADC counts (u32)                 |
+| `time`           | `time`                    | seconds since 1970-01-01 00:00:00    |
+| `temperature`    | `time`                    | degree_Celsius (ITS-90)              |
+| `conductivity`   | `time`                    | S/m                                  |
+| `pressure`       | `time`                    | dbar                                 |
+| `time_gps`       | `time_gps`                | seconds since 1970-01-01 00:00:00    |
+| `time_gps_utc`   | `time_gps`                | UTC from GPGGA NMEA sentence         |
+| `latitude`       | `time_gps`                | degrees_north                        |
+| `longitude`      | `time_gps`                | degrees_east                         |
+| `vnav_yaw`       | `time_vnav`               | degrees                              |
+| `vnav_pitch`     | `time_vnav`               | degrees                              |
+| `vnav_roll`      | `time_vnav`               | degrees                              |
+| `time_ecop`      | `time_ecop`               | seconds since 1970-01-01 00:00:00    |
+| `time_alt`       | `time_alt`                | seconds since 1970-01-01 00:00:00    |
+| `alt_distance`   | `time_alt`                | m                                    |
+| `time_isap`      | `time_isap`               | seconds since 1970-01-01 00:00:00    |
+| `isap_distance`  | `time_isap`               | m                                    |
+
+Global attributes include file header fields (`cruise`, `vessel`, `survey`,
+`offset_time`, etc.), `efe_channel_names` from the `$SOM3` setup, and
+`sensor_sn` from the `$DCAL` calibration packet.
+
+## Library usage
+
+The crate is split into a library (`rust_modraw`) and a binary (`modraw`). The
+library exposes the framer, all packet decoders, and the NetCDF writer so they
+can be used independently:
+
+```rust
+use rust_modraw::{BinaryFramer, NmeaScanner, Dataset, write_netcdf};
+use rust_modraw::{parse_som3, decode_efe4, decode_sb49, decode_dcal};
+use rust_modraw::{decode_gpgga, decode_vnmar, decode_ecop};
+use rust_modraw::{TimestampKind, file_header};
+```
+
+## Supported packet types
+
+| Marker    | Decoder         | Record type      | Description                        |
+|-----------|-----------------|------------------|------------------------------------|
+| `$SOM3`   | `parse_som3`    | `MetaData`       | Setup metadata (channels, rates)   |
+| `$DCAL`   | `decode_dcal`   | `SbeCalibration` | SBE49 calibration coefficients     |
+| `$EFE4`   | `decode_efe4`   | `EfeRecord`      | Raw ADC counts (80 samples/block)  |
+| `$SB49`   | `decode_sb49`   | `CtdRecord`      | SBE49 CTD (hex counts + cal)       |
+| `$SB41`   | `decode_sb41`   | `CtdRecord`      | SBE41 CTD (ASCII P,T,S)           |
+| `$GPGGA`  | `decode_gpgga`  | `GpsRecord`      | GPS fix (lat/lon/time)             |
+| `$INGGA`  | `decode_gpgga`  | `GpsRecord`      | GPS fix (alternate talker)         |
+| `$GPRMC`  | `decode_gprmc`  | `RmcRecord`      | Recommended minimum sentence       |
+| `$GPZDA`  | `decode_gpzda`  | `ZdaRecord`      | Date and time                      |
+| `$GPVTG`  | `decode_gpvtg`  | `VtgRecord`      | Track/speed over ground            |
+| `$GPGLL`  | `decode_gpgll`  | `GllRecord`      | Geographic position                |
+| `$VNMAR`  | `decode_vnmar`  | `VnavRecord`     | Attitude (yaw/pitch/roll)          |
+| `$ECOP`   | `decode_ecop`   | `EcopRecord`     | ECO-Puck raw payload               |
+| `$ALT`    | `decode_alt`    | `AltRecord`      | Altimeter (10-usec encoding)       |
+| `$ISAP`   | `decode_isap`   | `IsapRecord`     | ISA500 altimeter (direct meters)   |
+
+## Testing
+
+```sh
+# Unit tests (fast, no large fixtures needed)
+cargo test --lib
+
+# Integration tests (require fixture files in raw/ and fctd_motive/)
+cargo test -- --ignored
+
+# Clippy
+cargo clippy --all-targets -- -D warnings
+```
+
+## Module layout
+
+```
+src/
+  lib.rs               Public API re-exports
+  error.rs             ModrawError (thiserror)
+  file_header.rs       ASCII text header parser (FCTD)
+  framer.rs            BinaryFramer + NmeaScanner iterators
+  setup.rs             $SOM3 -> MetaData
+  timestamps.rs        Epoch-vs-uptime classification, GPS day alignment
+  netcdf_writer.rs     Dataset -> .nc
+  packets/
+    dcal.rs            $DCAL -> SbeCalibration
+    efe.rs             $EFE4 -> EfeRecord
+    ctd.rs             $SB49 / $SB41 -> CtdRecord
+    gps.rs             GPGGA/INGGA/GPRMC/GPZDA/GPVTG/GPGLL decoders
+    vnav.rs            $VNMAR -> VnavRecord
+    ecop.rs            $ECOP -> EcopRecord
+    altimeter.rs       $ALT + $ISAP decoders
+  bin/
+    modraw.rs          CLI entry point (dump, header, convert)
+```

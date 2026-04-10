@@ -1,3 +1,15 @@
+// This file is the legacy single-binary implementation. It is being
+// migrated piecewise into the `rust_modraw` library (`src/lib.rs`); see
+// the plan at `/Users/gunnar/.claude/plans/steady-dreaming-stardust.md`
+// steps 10–11 for the scheduled replacement. These `allow`s are
+// temporary — they silence clippy on legacy idioms so the new code can
+// ship clean without requiring a churn-y rewrite of the old path.
+#![allow(
+    clippy::manual_is_multiple_of,
+    clippy::let_unit_value,
+    clippy::implicit_saturating_sub
+)]
+
 use regex::bytes::Regex;
 use std::collections::HashMap;
 use std::env;
