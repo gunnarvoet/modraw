@@ -19,6 +19,7 @@
 
 use crate::error::{ModrawError, Result};
 use crate::framer::Packet;
+use crate::setup::AdcConf;
 use crate::timestamps::{TimestampKind, seconds_since_epoch};
 
 /// Number of records in a single `$EFE4` block. Hard-coded in Matlab
@@ -30,6 +31,29 @@ pub const TIMESTAMP_LEN: usize = 8;
 
 /// Width of a single ADC sample in bytes (24-bit unsigned, big-endian).
 pub const SAMPLE_LEN: usize = 3;
+
+/// Convert a raw 24-bit ADC count to voltage.
+///
+/// - **Unipolar**: `volt = full_range / gain * counts / 2^24`
+/// - **Bipolar**:  `volt = full_range / gain * (counts / 2^23 - 1)`
+///
+/// Gain is always 1. Reference: `mod_som_read_epsi_files_v4.m` lines 391–407.
+pub fn count_to_volt(count: u32, full_range: f64, adc_conf: AdcConf) -> f64 {
+    match adc_conf {
+        AdcConf::Unipolar => full_range * (count as f64) / (1u32 << 24) as f64,
+        AdcConf::Bipolar => full_range * ((count as f64) / (1u32 << 23) as f64 - 1.0),
+    }
+}
+
+/// Convert accelerometer voltage to g-units.
+///
+/// `g = (volt - acc_offset) / acc_factor` where `acc_offset = 0.9 V`
+/// (half of 1.8 V full range) and `acc_factor = 0.4` (400 mV/g).
+///
+/// Reference: `mod_som_read_epsi_files_v4.m` lines 409–413.
+pub fn volt_to_g(volt: f64) -> f64 {
+    (volt - 0.9) / 0.4
+}
 
 /// One EFE sample block (80 of these per `$EFE4` packet).
 #[derive(Debug, Clone, PartialEq)]
@@ -352,5 +376,52 @@ mod tests {
             let start = i * 7;
             assert_eq!(&efe_data.counts[start..start + 7], &rec.counts[..]);
         }
+    }
+
+    // ── Conversion function tests ────────────────────────────────
+
+    #[test]
+    fn count_to_volt_unipolar_midscale() {
+        // Unipolar: count 2^23 at FR=2.5 → 2.5 * 2^23 / 2^24 = 1.25 V
+        use crate::setup::AdcConf;
+        let v = count_to_volt(1 << 23, 2.5, AdcConf::Unipolar);
+        assert!((v - 1.25).abs() < 1e-12, "got {v}");
+    }
+
+    #[test]
+    fn count_to_volt_bipolar_midscale() {
+        // Bipolar: count 2^23 at FR=2.5 → 2.5 * (2^23 / 2^23 - 1) = 0.0 V
+        use crate::setup::AdcConf;
+        let v = count_to_volt(1 << 23, 2.5, AdcConf::Bipolar);
+        assert!(v.abs() < 1e-12, "got {v}");
+    }
+
+    #[test]
+    fn count_to_volt_unipolar_zero() {
+        use crate::setup::AdcConf;
+        let v = count_to_volt(0, 2.5, AdcConf::Unipolar);
+        assert!(v.abs() < 1e-12, "got {v}");
+    }
+
+    #[test]
+    fn count_to_volt_bipolar_full() {
+        // Bipolar: count 2^24-1 at FR=2.5 → ~2.5 * (2^24-1 / 2^23 - 1) ≈ 2.5
+        use crate::setup::AdcConf;
+        let v = count_to_volt((1 << 24) - 1, 2.5, AdcConf::Bipolar);
+        assert!((v - 2.5).abs() < 1e-5, "got {v}");
+    }
+
+    #[test]
+    fn volt_to_g_zero() {
+        // 0.9 V → 0.0 g (midpoint of 1.8 V range)
+        let g = volt_to_g(0.9);
+        assert!(g.abs() < 1e-12, "got {g}");
+    }
+
+    #[test]
+    fn volt_to_g_one() {
+        // 1.3 V → 1.0 g
+        let g = volt_to_g(1.3);
+        assert!((g - 1.0).abs() < 1e-12, "got {g}");
     }
 }

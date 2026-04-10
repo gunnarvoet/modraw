@@ -9,6 +9,10 @@
 //!
 //! | Variable       | Dimension  | Units / comment                          |
 //! |----------------|------------|------------------------------------------|
+//! | `efe_time`     | `efe_time` | `seconds since 1970-01-01 00:00:00`      |
+//! | `{ch}_count`   | `efe_time` | raw ADC counts (u32), per channel        |
+//! | `{ch}_volt`    | `efe_time` | V (non-accelerometer channels)           |
+//! | `{ch}_g`       | `efe_time` | g (accelerometer channels)               |
 //! | `time`         | `time`     | `seconds since 1970-01-01 00:00:00`      |
 //! | `temperature`  | `time`     | `degree_Celsius`                         |
 //! | `conductivity` | `time`     | `S/m`                                    |
@@ -17,8 +21,6 @@
 //! | `time_gps_utc` | `time_gps` | UTC from NMEA sentence                   |
 //! | `latitude`     | `time_gps` | `degrees_north`                          |
 //! | `longitude`    | `time_gps` | `degrees_east`                           |
-//! | `efe_time`     | `efe_time` | `seconds since 1970-01-01 00:00:00`      |
-//! | `efe_counts`   | `(efe_time, efe_channel)` | raw ADC counts (u32)    |
 
 use std::path::Path;
 
@@ -26,6 +28,7 @@ use crate::error::Result;
 use crate::file_header::FileHeader;
 use crate::packets::{CtdRecord, EcopRecord, GpsRecord, SbeCalibration, VnavRecord};
 use crate::packets::altimeter::{AltRecord, IsapRecord};
+use crate::packets::efe::{count_to_volt, volt_to_g};
 use crate::setup::MetaData;
 
 /// Columnar storage for EFE data — zero per-record heap allocation.
@@ -133,24 +136,55 @@ pub fn write_netcdf<P: AsRef<Path>>(path: P, ds: &Dataset) -> Result<()> {
         let n_channels = ds.efe.n_channels;
 
         file.add_dimension("efe_time", n_records)?;
-        file.add_dimension("efe_channel", n_channels)?;
-
-        // Channel names as a global attribute (requires MetaData).
-        if let Some(meta) = &ds.metadata {
-            let names = meta.channels.join(",");
-            file.add_attribute("efe_channel_names", names.as_str())?;
-        }
 
         // efe_time — 1D f64, single bulk write
         let mut v_time = file.add_variable::<f64>("efe_time", &["efe_time"])?;
         v_time.put_attribute("units", "seconds since 1970-01-01 00:00:00")?;
         v_time.put_values(&ds.efe.times, ..)?;
 
-        // efe_counts — 2D u32 (efe_time, efe_channel), single bulk write
-        let mut v_counts =
-            file.add_variable::<u32>("efe_counts", &["efe_time", "efe_channel"])?;
-        v_counts.put_attribute("long_name", "raw ADC counts")?;
-        v_counts.put_values(&ds.efe.counts, ..)?;
+        if let Some(meta) = &ds.metadata {
+            // Per-channel 1D variables with counts-to-physical conversion.
+            for (i, sensor) in meta.sensors.iter().enumerate() {
+                // Extract column i from the flat row-major counts array.
+                let col: Vec<u32> = (0..n_records)
+                    .map(|r| ds.efe.counts[r * n_channels + i])
+                    .collect();
+
+                // Write {name}_count
+                let count_name = format!("{}_count", sensor.name);
+                let mut v = file.add_variable::<u32>(&count_name, &["efe_time"])?;
+                v.put_attribute("long_name", format!("{} raw ADC count", sensor.name).as_str())?;
+                v.put_values(&col, ..)?;
+
+                // Convert counts to volts, then to final physical unit.
+                let volts: Vec<f64> = col
+                    .iter()
+                    .map(|&c| count_to_volt(c, sensor.full_range, sensor.adc_conf))
+                    .collect();
+
+                if sensor.full_range == 1.8 {
+                    // Accelerometer: write {name}_g (drop _volt).
+                    let gs: Vec<f64> = volts.iter().map(|&v| volt_to_g(v)).collect();
+                    let g_name = format!("{}_g", sensor.name);
+                    let mut v = file.add_variable::<f64>(&g_name, &["efe_time"])?;
+                    v.put_attribute("units", "g")?;
+                    v.put_values(&gs, ..)?;
+                } else {
+                    // Non-accelerometer: write {name}_volt.
+                    let volt_name = format!("{}_volt", sensor.name);
+                    let mut v = file.add_variable::<f64>(&volt_name, &["efe_time"])?;
+                    v.put_attribute("units", "V")?;
+                    v.put_values(&volts, ..)?;
+                }
+            }
+        } else {
+            // Fallback: no metadata — write raw 2D efe_counts.
+            file.add_dimension("efe_channel", n_channels)?;
+            let mut v_counts =
+                file.add_variable::<u32>("efe_counts", &["efe_time", "efe_channel"])?;
+            v_counts.put_attribute("long_name", "raw ADC counts")?;
+            v_counts.put_values(&ds.efe.counts, ..)?;
+        }
     }
 
     // ── CTD section (backward-compatible variable names) ─────────
@@ -255,9 +289,12 @@ pub fn write_netcdf<P: AsRef<Path>>(path: P, ds: &Dataset) -> Result<()> {
 mod tests {
     use super::*;
 
-    /// Round-trip: write a small EFE dataset, read it back and verify.
+    /// Round-trip: write a small EFE dataset with per-channel variables,
+    /// read it back and verify counts, volts, and g values.
     #[test]
     fn roundtrip_efe_section() {
+        use crate::setup::{AdcConf, SensorMeta};
+
         let dir = std::env::temp_dir().join("modraw_nc_test");
         let _ = std::fs::create_dir_all(&dir);
         let path = dir.join("test_efe.nc");
@@ -275,6 +312,11 @@ mod tests {
             metadata: Some(MetaData {
                 n_channels: 3,
                 channels: vec!["t1".into(), "s1".into(), "a1".into()],
+                sensors: vec![
+                    SensorMeta { name: "t1".into(), adc_conf: AdcConf::Unipolar, full_range: 2.5 },
+                    SensorMeta { name: "s1".into(), adc_conf: AdcConf::Bipolar, full_range: 2.5 },
+                    SensorMeta { name: "a1".into(), adc_conf: AdcConf::Unipolar, full_range: 1.8 },
+                ],
                 recs_per_block: 80,
             }),
             efe: EfeData {
@@ -299,24 +341,46 @@ mod tests {
             f.attribute("cruise").unwrap().value().unwrap(),
             netcdf::AttributeValue::Str("MOTIVE".into())
         );
-        assert_eq!(
-            f.attribute("efe_channel_names").unwrap().value().unwrap(),
-            netcdf::AttributeValue::Str("t1,s1,a1".into())
-        );
+
+        // No more efe_channel dimension or efe_channel_names attribute.
+        assert!(f.dimension("efe_channel").is_none());
+        assert!(f.attribute("efe_channel_names").is_none());
+        assert!(f.variable("efe_counts").is_none());
 
         // Dimensions
         assert_eq!(f.dimension("efe_time").unwrap().len(), 2);
-        assert_eq!(f.dimension("efe_channel").unwrap().len(), 3);
 
         // efe_time variable
         let v_time = f.variable("efe_time").unwrap();
         let times: Vec<f64> = v_time.get_values(..).unwrap();
         assert_eq!(times, vec![1000.0, 1001.0]);
 
-        // efe_counts variable
-        let v_counts = f.variable("efe_counts").unwrap();
-        let counts: Vec<u32> = v_counts.get_values(..).unwrap();
-        assert_eq!(counts, vec![100, 200, 300, 110, 210, 310]);
+        // Per-channel count variables
+        let t1_count: Vec<u32> = f.variable("t1_count").unwrap().get_values(..).unwrap();
+        assert_eq!(t1_count, vec![100, 110]);
+
+        let s1_count: Vec<u32> = f.variable("s1_count").unwrap().get_values(..).unwrap();
+        assert_eq!(s1_count, vec![200, 210]);
+
+        let a1_count: Vec<u32> = f.variable("a1_count").unwrap().get_values(..).unwrap();
+        assert_eq!(a1_count, vec![300, 310]);
+
+        // t1_volt (Unipolar, FR=2.5): 100 → 2.5 * 100 / 2^24
+        let t1_volt: Vec<f64> = f.variable("t1_volt").unwrap().get_values(..).unwrap();
+        let expected_t1_v0 = 2.5 * 100.0 / (1u32 << 24) as f64;
+        assert!((t1_volt[0] - expected_t1_v0).abs() < 1e-12);
+
+        // s1_volt (Bipolar, FR=2.5): 200 → 2.5 * (200 / 2^23 - 1)
+        let s1_volt: Vec<f64> = f.variable("s1_volt").unwrap().get_values(..).unwrap();
+        let expected_s1_v0 = 2.5 * (200.0 / (1u32 << 23) as f64 - 1.0);
+        assert!((s1_volt[0] - expected_s1_v0).abs() < 1e-12);
+
+        // a1 gets _g, not _volt (Unipolar, FR=1.8)
+        assert!(f.variable("a1_volt").is_none());
+        let a1_g: Vec<f64> = f.variable("a1_g").unwrap().get_values(..).unwrap();
+        let expected_a1_volt = 1.8 * 300.0 / (1u32 << 24) as f64;
+        let expected_a1_g = (expected_a1_volt - 0.9) / 0.4;
+        assert!((a1_g[0] - expected_a1_g).abs() < 1e-12);
     }
 
     /// Empty EFE vec → no EFE dimensions/variables created.
@@ -334,7 +398,8 @@ mod tests {
         assert!(f.variable("efe_counts").is_none());
     }
 
-    /// No FileHeader → no global header attributes.
+    /// No FileHeader or MetaData → no global header attributes; EFE falls
+    /// back to 2D `efe_counts` layout.
     #[test]
     fn no_header_produces_no_header_attrs() {
         let dir = std::env::temp_dir().join("modraw_nc_test");
@@ -356,7 +421,10 @@ mod tests {
         let f = netcdf::open(&path).unwrap();
         assert!(f.attribute("offset_time").is_none());
         assert!(f.attribute("cruise").is_none());
-        // EFE section still written
+        // EFE section still written — fallback 2D layout
         assert_eq!(f.dimension("efe_time").unwrap().len(), 1);
+        assert_eq!(f.dimension("efe_channel").unwrap().len(), 1);
+        let counts: Vec<u32> = f.variable("efe_counts").unwrap().get_values(..).unwrap();
+        assert_eq!(counts, vec![1]);
     }
 }

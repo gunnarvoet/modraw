@@ -85,7 +85,9 @@ The converter writes the following sections (each skipped when empty):
 | Variable         | Dimension                 | Units / notes                        |
 |------------------|---------------------------|--------------------------------------|
 | `efe_time`       | `efe_time`                | seconds since 1970-01-01 00:00:00    |
-| `efe_counts`     | `(efe_time, efe_channel)` | raw ADC counts (u32)                 |
+| `{ch}_count`     | `efe_time`                | raw ADC counts (u32), one per channel|
+| `{ch}_volt`      | `efe_time`                | V (t/s/f/c channels only)            |
+| `{ch}_g`         | `efe_time`                | g (accelerometer channels only)      |
 | `time`           | `time`                    | seconds since 1970-01-01 00:00:00    |
 | `temperature`    | `time`                    | degree_Celsius (ITS-90)              |
 | `conductivity`   | `time`                    | S/m                                  |
@@ -103,9 +105,15 @@ The converter writes the following sections (each skipped when empty):
 | `time_isap`      | `time_isap`               | seconds since 1970-01-01 00:00:00    |
 | `isap_distance`  | `time_isap`               | m                                    |
 
+EFE channel names (e.g. `t1`, `s1`, `a1`) come from the `$SOM3` setup metadata.
+Each channel gets a `_count` variable (raw ADC) plus a physical-unit variable:
+`_volt` for temperature/shear/fluorometer/conductivity channels (counts-to-volts
+via unipolar or bipolar ADC formula), or `_g` for accelerometers (volts-to-g
+conversion). The ADC mode (unipolar/bipolar) is determined from the `CONFIG_0`
+register in each sensor's 60-byte entry within `$SOM3`.
+
 Global attributes include file header fields (`cruise`, `vessel`, `survey`,
-`offset_time`, etc.), `efe_channel_names` from the `$SOM3` setup, and
-`sensor_sn` from the `$DCAL` calibration packet.
+`offset_time`, etc.) and `sensor_sn` from the `$DCAL` calibration packet.
 
 ## Library usage
 
@@ -126,7 +134,7 @@ use rust_modraw::{TimestampKind, file_header};
 |-----------|-----------------|------------------|------------------------------------|
 | `$SOM3`   | `parse_som3`    | `MetaData`       | Setup metadata (channels, rates)   |
 | `$DCAL`   | `decode_dcal`   | `SbeCalibration` | SBE49 calibration coefficients     |
-| `$EFE4`   | `decode_efe4`   | `EfeRecord`      | Raw ADC counts (80 samples/block)  |
+| `$EFE4`   | `decode_efe4`   | `EfeRecord`      | ADC counts + volt/g conversion     |
 | `$SB49`   | `decode_sb49`   | `CtdRecord`      | SBE49 CTD (hex counts + cal)       |
 | `$SB41`   | `decode_sb41`   | `CtdRecord`      | SBE41 CTD (ASCII P,T,S)           |
 | `$GPGGA`  | `decode_gpgga`  | `GpsRecord`      | GPS fix (lat/lon/time)             |
@@ -161,12 +169,12 @@ src/
   error.rs             ModrawError (thiserror)
   file_header.rs       ASCII text header parser (FCTD)
   framer.rs            BinaryFramer + NmeaScanner iterators
-  setup.rs             $SOM3 -> MetaData
+  setup.rs             $SOM3 -> MetaData (channels, ADC config, full_range)
   timestamps.rs        Epoch-vs-uptime classification, GPS day alignment
   netcdf_writer.rs     Dataset -> .nc
   packets/
     dcal.rs            $DCAL -> SbeCalibration
-    efe.rs             $EFE4 -> EfeRecord
+    efe.rs             $EFE4 -> EfeRecord + count_to_volt/volt_to_g
     ctd.rs             $SB49 / $SB41 -> CtdRecord
     gps.rs             GPGGA/INGGA/GPRMC/GPZDA/GPVTG/GPGLL decoders
     vnav.rs            $VNMAR -> VnavRecord

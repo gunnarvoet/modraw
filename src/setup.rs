@@ -16,6 +16,30 @@
 
 use crate::error::{ModrawError, Result};
 
+/// ADC configuration: unipolar or bipolar mode.
+///
+/// Determined by the `CONFIG_0` register (u16 LE at byte offset 40) in
+/// each 60-byte sensor entry within the EFE submodule of `$SOM3`.
+///
+/// Reference: `epsiSetup_fill_meta_data.m` lines 104–122.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum AdcConf {
+    Unipolar,
+    Bipolar,
+}
+
+/// Per-channel sensor metadata parsed from the `$SOM3` EFE submodule.
+#[derive(Debug, Clone, PartialEq)]
+pub struct SensorMeta {
+    /// Short name, e.g. `"t1"`, `"s1"`, `"a1"`.
+    pub name: String,
+    /// ADC mode (unipolar / bipolar).
+    pub adc_conf: AdcConf,
+    /// Full-scale ADC range in volts: 2.5 V for t/s/f/c channels,
+    /// 1.8 V for accelerometers (a1/a2/a3).
+    pub full_range: f64,
+}
+
 /// The minimal view of `$SOM3` that downstream decoders need today.
 #[derive(Debug, Default, Clone, PartialEq)]
 pub struct MetaData {
@@ -26,6 +50,8 @@ pub struct MetaData {
     /// `["t1","t2","s1","s2","a1","a2","a3"]` (modsom_0),
     /// `["t1","t2","f1","c1","a1","a2","a3"]` (FCTD).
     pub channels: Vec<String>,
+    /// Per-channel sensor metadata (same order as `channels`).
+    pub sensors: Vec<SensorMeta>,
     /// EFE records per `$EFE4` block (Matlab v4 hard-codes 80 at line
     /// 304; the setup bytes report the same value under the name
     /// `sample_per_record`).
@@ -99,6 +125,7 @@ fn parse_efe_module(module: &[u8]) -> Result<MetaData> {
     }
 
     let mut channels = Vec::with_capacity(nb_channel as usize);
+    let mut sensors = Vec::with_capacity(nb_channel as usize);
     for c in 0..nb_channel as usize {
         let entry = &module[SENSOR_OFF + c * SENSOR_LEN..SENSOR_OFF + (c + 1) * SENSOR_LEN];
         // Name is up to 4 bytes at the start of the entry, null-padded.
@@ -115,12 +142,36 @@ fn parse_efe_module(module: &[u8]) -> Result<MetaData> {
                 ))
             })?
             .to_string();
+
+        // CONFIG_0 register at byte offset 40 within the 60-byte sensor entry.
+        let config_0 = read_u16_le(entry, 40).unwrap_or(0);
+        let adc_conf = match config_0 {
+            0x01E0 => AdcConf::Unipolar,
+            0x09E0 => AdcConf::Bipolar,
+            _ => {
+                // Fallback by channel name (epsiSetup_fill_meta_data.m:112-118).
+                if name.starts_with('s') {
+                    AdcConf::Bipolar
+                } else {
+                    AdcConf::Unipolar
+                }
+            }
+        };
+
+        let full_range = if name.starts_with('a') { 1.8 } else { 2.5 };
+
+        sensors.push(SensorMeta {
+            name: name.clone(),
+            adc_conf,
+            full_range,
+        });
         channels.push(name);
     }
 
     Ok(MetaData {
         n_channels: nb_channel,
         channels,
+        sensors,
         recs_per_block: sample_per_record,
     })
 }
@@ -148,6 +199,11 @@ pub fn find_submodule<'a>(payload: &'a [u8], tag: &[u8]) -> Option<&'a [u8]> {
     }
     let end = size_start.checked_add(size)?;
     payload.get(size_start..end)
+}
+
+fn read_u16_le(buf: &[u8], offset: usize) -> Option<u16> {
+    let bytes: [u8; 2] = buf.get(offset..offset + 2)?.try_into().ok()?;
+    Some(u16::from_le_bytes(bytes))
 }
 
 fn read_u32_le(buf: &[u8], offset: usize) -> Option<u32> {
@@ -194,6 +250,27 @@ mod tests {
             vec!["t1", "t2", "s1", "s2", "a1", "a2", "a3"]
         );
         assert_eq!(meta.recs_per_block, 80);
+        assert_eq!(meta.sensors.len(), 7);
+
+        // Verify sensor metadata: names, ADC conf, and full_range.
+        let names: Vec<&str> = meta.sensors.iter().map(|s| s.name.as_str()).collect();
+        assert_eq!(names, vec!["t1", "t2", "s1", "s2", "a1", "a2", "a3"]);
+
+        // t1, t2 → Unipolar, FR=2.5
+        assert_eq!(meta.sensors[0].adc_conf, AdcConf::Unipolar);
+        assert_eq!(meta.sensors[0].full_range, 2.5);
+        assert_eq!(meta.sensors[1].adc_conf, AdcConf::Unipolar);
+
+        // s1, s2 → Bipolar, FR=2.5
+        assert_eq!(meta.sensors[2].adc_conf, AdcConf::Bipolar);
+        assert_eq!(meta.sensors[2].full_range, 2.5);
+        assert_eq!(meta.sensors[3].adc_conf, AdcConf::Bipolar);
+
+        // a1, a2, a3 → Unipolar, FR=1.8
+        for i in 4..7 {
+            assert_eq!(meta.sensors[i].adc_conf, AdcConf::Unipolar);
+            assert_eq!(meta.sensors[i].full_range, 1.8);
+        }
     }
 
     #[test]
@@ -209,6 +286,22 @@ mod tests {
             vec!["t1", "t2", "f1", "c1", "a1", "a2", "a3"]
         );
         assert_eq!(meta.recs_per_block, 80);
+        assert_eq!(meta.sensors.len(), 7);
+
+        // t1, t2 → Unipolar, FR=2.5
+        assert_eq!(meta.sensors[0].adc_conf, AdcConf::Unipolar);
+        assert_eq!(meta.sensors[1].adc_conf, AdcConf::Unipolar);
+
+        // f1 → FR=2.5 (not an accelerometer)
+        assert_eq!(meta.sensors[2].full_range, 2.5);
+        // c1 → FR=2.5
+        assert_eq!(meta.sensors[3].full_range, 2.5);
+
+        // a1, a2, a3 → Unipolar, FR=1.8
+        for i in 4..7 {
+            assert_eq!(meta.sensors[i].adc_conf, AdcConf::Unipolar);
+            assert_eq!(meta.sensors[i].full_range, 1.8);
+        }
     }
 
     #[test]

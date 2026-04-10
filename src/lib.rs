@@ -28,10 +28,11 @@ pub use framer::{
 };
 pub use packets::{
     AltRecord, CtdRecord, EcopRecord, EfeRecord, GllRecord, GpsRecord, IsapRecord, RmcRecord,
-    SbeCalibration, VnavRecord, VtgRecord, ZdaRecord, decode_alt, decode_dcal, decode_ecop,
-    decode_efe4, decode_efe4_into, decode_gpgga, decode_gpgll, decode_gprmc, decode_gpvtg,
-    decode_gpzda, decode_isap, decode_sb41, decode_sb49, decode_vnmar, parse_cal_text,
+    SbeCalibration, VnavRecord, VtgRecord, ZdaRecord, count_to_volt, decode_alt, decode_dcal,
+    decode_ecop, decode_efe4, decode_efe4_into, decode_gpgga, decode_gpgll, decode_gprmc,
+    decode_gpvtg, decode_gpzda, decode_isap, decode_sb41, decode_sb49, decode_vnmar,
+    parse_cal_text, volt_to_g,
 };
-pub use setup::{MetaData, parse_som3};
+pub use setup::{AdcConf, MetaData, SensorMeta, parse_som3};
 pub use netcdf_writer::{Dataset, EfeData, write_netcdf};
 pub use timestamps::{TimestampKind, classify, classify_slice, seconds_since_epoch};
