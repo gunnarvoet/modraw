@@ -161,7 +161,51 @@ cargo test -- --ignored
 cargo clippy --all-targets -- -D warnings
 ```
 
-## Module layout
+## Package structure
+
+The crate is split into a library (`rust_modraw`) and a CLI binary (`modraw`).
+Data flows through four stages:
+
+```
+.modraw file on disk
+  |
+  |-- file_header.rs      parse optional ASCII text header (FCTD files)
+  |
+  |-- framer.rs            BinaryFramer scans raw bytes, yields Packet structs
+  |                        NmeaScanner does the same for NMEA sentences
+  |
+  |-- setup.rs             parse_som3() decodes the $SOM3 setup packet into
+  |                        MetaData (channel count, sensor names, ADC config)
+  |
+  |-- packets/*.rs         per-marker decoders turn a Packet into typed records
+  |     efe.rs               $EFE4 -> EfeRecord (ADC counts, count/volt/g)
+  |     ctd.rs               $SB49/$SB41 -> CtdRecord (T, C, P)
+  |     dcal.rs              $DCAL -> SbeCalibration (CTD cal coefficients)
+  |     gps.rs               GPGGA/GPRMC/GPZDA/GPVTG/GPGLL -> GpsRecord, etc.
+  |     vnav.rs              $VNMAR -> VnavRecord (yaw/pitch/roll/accel/gyro)
+  |     ecop.rs              $ECOP -> EcopRecord (raw payload)
+  |     altimeter.rs         $ALT/$ISAP -> AltRecord/IsapRecord
+  |
+  |-- timestamps.rs        classify timestamps as epoch-ms vs uptime-ms
+  |
+  '-- netcdf_writer.rs     Dataset collects all decoded records, writes .nc
+```
+
+Key design choices:
+
+- **Zero-copy framing.** `BinaryFramer` borrows payload slices directly from the
+  input buffer; data is only copied during decoding.
+- **Columnar EFE storage.** `EfeData` stores timestamps and ADC counts in flat
+  `Vec`s (row-major) rather than per-record `Vec`s, avoiding millions of small
+  allocations and enabling bulk NetCDF writes.
+- **Narrow decoders.** Each packet decoder validates just enough to produce sound
+  output. Cross-cutting concerns (timestamp classification, unit conversion,
+  NetCDF layout) stay with the caller.
+- **Optional sections.** The `Dataset` only emits NetCDF groups for packet types
+  that actually appeared in the input, since different instrument configurations
+  produce different packet mixes.
+
+### Source layout
 
 ```
 src/

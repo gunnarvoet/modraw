@@ -5,7 +5,7 @@
 //! optional and only emitted when the corresponding `Vec` is non-empty.
 //!
 //! Variable names and units preserve backward compatibility with the
-//! legacy `main.rs` writer:
+//! original Matlab implementation:
 //!
 //! | Variable       | Dimension  | Units / comment                          |
 //! |----------------|------------|------------------------------------------|
